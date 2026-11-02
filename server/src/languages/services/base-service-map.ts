@@ -1,7 +1,7 @@
 import {SymbolInformation, LocationLink, Hover, Location, TextDocuments, RemoteWindow} from 'vscode-languageserver'
 import {TextDocument} from 'vscode-languageserver-textdocument'
 import {FileTracker, FileTrackerOptions, Logger} from '../../core'
-import {Part, PartConvertor} from '../parts'
+import {Part, PartConvertor, PartType} from '../parts'
 import {BaseService} from './base-service'
 import {CompletionLabel} from './types'
 import {findMaximum} from '../../utils/list'
@@ -216,6 +216,26 @@ export abstract class BaseServiceMap<S extends BaseService> extends FileTracker 
 		return (contextual.length > 0 ? contextual : normal).map(({service, part}) => {
 			return PartConvertor.toLocation(part, service.document)
 		})
+	}
+
+	/** Collect suffix selectors whose expanded names can inherit a parent rename. */
+	async getRenameNestingMatches(type: PartType): Promise<PartDocumentMatch[]> {
+		await this.beFresh()
+		let matches: PartDocumentMatch[] = []
+
+		for (let service of this.walkAvailableServices()) {
+			if (this.isRenameExcludedURI(service.document.uri)) {
+				continue
+			}
+
+			for (let part of service.getPartsByType(type)) {
+				if (part.isSelectorDetailedType() && part.rawText.startsWith('&') && part.rawText !== '&') {
+					matches.push({part, document: service.document})
+				}
+			}
+		}
+
+		return matches
 	}
 
 	/** Find every exact selector/reference match for rename, without contextual narrowing. */

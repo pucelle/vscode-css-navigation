@@ -3,6 +3,14 @@ import * as vscode from 'vscode'
 import {getFixtureFileUri, prepare} from './helper'
 
 
+/** Client startup exposed by the extension for provider readiness in these tests. */
+interface RenameTestExtension {
+
+	/** Get the workspace client and its in-progress startup promise. */
+	ensureClientForOpenedURI(uri: vscode.Uri): {start(): Promise<void>} | null
+}
+
+
 describe('Test Nested Selector Rename', () => {
 	let scssDocument: vscode.TextDocument
 	let htmlDocument: vscode.TextDocument
@@ -13,6 +21,10 @@ describe('Test Nested Selector Rename', () => {
 		scssDocument = await vscode.workspace.openTextDocument(getFixtureFileUri('css/rename.scss'))
 		htmlDocument = await vscode.workspace.openTextDocument(getFixtureFileUri('rename.html'))
 		tsDocument = await vscode.workspace.openTextDocument(getFixtureFileUri('rename.ts'))
+		let extension = vscode.extensions.getExtension<RenameTestExtension>('pucelle.vscode-css-navigation')!
+		let client = extension.exports.ensureClientForOpenedURI(scssDocument.uri)
+		assert.ok(client, 'Expected a client for the rename fixtures')
+		await client.start()
 	})
 
 	it('Should rename the Sass suffix and its HTML reference from SCSS', async () => {
@@ -27,9 +39,27 @@ describe('Test Nested Selector Rename', () => {
 		await assertRename(tsDocument, 'maps-je-portrait', 'maps-portrait')
 	})
 
+	it('Should rename parent-derived class references from SCSS', async () => {
+		await assertRename(scssDocument, 'maps', 'renamed-maps', '.maps {', '.renamed-maps {')
+	})
+
+	it('Should rename parent-derived class references from HTML', async () => {
+		await assertRename(htmlDocument, 'maps', 'renamed-maps', '.maps {', '.renamed-maps {')
+	})
+
+	it('Should rename parent-derived class references from TypeScript', async () => {
+		await assertRename(tsDocument, 'maps', 'renamed-maps', '.maps {', '.renamed-maps {')
+	})
+
 
 	/** Exercise the actual VS Code provider selection and validate cross-file edits. */
-	async function assertRename(document: vscode.TextDocument, oldName: string, newName: string) {
+	async function assertRename(
+		document: vscode.TextDocument,
+		oldName: string,
+		newName: string,
+		oldSCSS = '&-je-portrait',
+		newSCSS = '&-portrait'
+	) {
 		await vscode.window.showTextDocument(document)
 		let offset = document.getText().indexOf(oldName) + 2
 
@@ -38,9 +68,14 @@ describe('Test Nested Selector Rename', () => {
 		)
 
 		assert.ok(edit, 'Expected a workspace rename edit')
-		assert.strictEqual(applyEdits(scssDocument, edit), scssDocument.getText().replace('&-je-portrait', '&-portrait'))
-		assert.strictEqual(applyEdits(htmlDocument, edit), htmlDocument.getText().replace('maps-je-portrait', 'maps-portrait'))
-		assert.strictEqual(applyEdits(tsDocument, edit), tsDocument.getText().replace('maps-je-portrait', 'maps-portrait'))
+		assert.strictEqual(applyEdits(scssDocument, edit), scssDocument.getText().replace(oldSCSS, newSCSS))
+		let oldExpanded = oldName.startsWith('&') ? 'maps' + oldName.slice(1) : oldName
+		let newExpanded = newName.startsWith('&') ? 'maps' + newName.slice(1) : newName
+
+		for (let referenceDocument of [htmlDocument, tsDocument]) {
+			let expected = referenceDocument.getText().split(oldExpanded).join(newExpanded)
+			assert.strictEqual(applyEdits(referenceDocument, edit), expected)
+		}
 	}
 
 

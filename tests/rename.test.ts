@@ -7,7 +7,7 @@ import {TrackingTest} from '../server/src/core/file-tracker/tracking-test'
 import {buildRenameWorkspaceEdit, prepareRename, rename as renameSelector} from '../server/src/rename'
 
 
-const configuration = {
+const CONFIGURATION = {
 	enableClassNameDefinitionDiagnostic: false,
 	enableClassNameReferenceDiagnostic: false,
 } as any
@@ -30,9 +30,63 @@ function applyChanges(document: TextDocument, edits: {range: {start: any, end: a
 
 
 describe('class and id rename', () => {
+	it.each(['scss', 'html', 'ts'])('renames parent-derived classes from %s without changing suffix syntax', async language => {
+		let config = {
+			...CONFIGURATION,
+			activeHTMLFileExtensions: ['html', 'ts', 'js'],
+			activeCSSFileExtensions: ['scss', 'css'],
+			enableGlobalEmbeddedCSS: false,
+		} as any
+		let options = {includeFileGlobPattern: '**/*.{html,ts,js,scss,css}'}
+		let cssMap = new CSSServiceMap({all: () => []} as any, {} as any, options, config)
+		let htmlMap = new HTMLServiceMap({all: () => []} as any, {} as any, options, config)
+		htmlMap.bindCSSServiceMap(cssMap)
+		let scssText = `.a, .other {
+			&-b {
+				&.active {}
+				@media screen { &-c {} }
+			}
+			.independent {}
+		}
+		.a-b { &-external {} }
+		.a-unrelated {}
+		#aa-b {}`
+		let markup = `<div class="a a-b a-b-c a-b-external a-unrelated other-b other-b-c" id="aa-b"></div>`
+		let htmlText = language === 'ts' ? 'const view = html`' + markup + '`' : markup
+		let htmlExtension = language === 'ts' ? 'ts' : 'html'
+		let htmlLanguage = language === 'ts' ? 'typescript' : 'html'
+		let scssDocument = TextDocument.create('file:///workspace/style.scss', 'scss', 1, scssText)
+		let htmlDocument = TextDocument.create(`file:///workspace/index.${htmlExtension}`, htmlLanguage, 1, htmlText)
+		let jsText = `document.querySelector('.a-b-c'); element.classList.add('a-b-external')`
+		let jsDocument = TextDocument.create('file:///workspace/query.js', 'javascript', 1, jsText)
+		let cssText = `.a-b-c {}\n.a-unrelated {}`
+		let cssDocument = TextDocument.create('file:///workspace/explicit.css', 'css', 1, cssText)
+		cssMap.trackOpenedDocument(scssDocument)
+		cssMap.trackOpenedDocument(cssDocument)
+		htmlMap.trackOpenedDocument(htmlDocument)
+		htmlMap.trackOpenedDocument(jsDocument)
+		let document = language === 'scss' ? scssDocument : htmlDocument
+		let offset = document.getText().indexOf(language === 'scss' ? '.a,' : 'a a-b') + 1
+		let edit = await renameSelector(document, offset, 'renamed', htmlMap, cssMap, config)
+
+		expect(applyChanges(scssDocument, edit!.changes![scssDocument.uri])).toBe(
+			scssText.replace('.a,', '.renamed,').replace('.a-b {', '.renamed-b {')
+		)
+
+		expect(applyChanges(htmlDocument, edit!.changes![htmlDocument.uri])).toBe(
+			htmlText.replace('a a-b a-b-c a-b-external', 'renamed renamed-b renamed-b-c renamed-b-external')
+		)
+
+		expect(applyChanges(jsDocument, edit!.changes![jsDocument.uri])).toBe(
+			`document.querySelector('.renamed-b-c'); element.classList.add('renamed-b-external')`
+		)
+
+		expect(applyChanges(cssDocument, edit!.changes![cssDocument.uri])).toBe(`.renamed-b-c {}\n.a-unrelated {}`)
+	})
+
 	it.each(['scss', 'html', 'ts'])('renames maps-je-portrait through the full %s request path', async language => {
 		let config = {
-			...configuration,
+			...CONFIGURATION,
 			activeHTMLFileExtensions: ['html', 'ts'],
 			activeCSSFileExtensions: ['scss'],
 			enableGlobalEmbeddedCSS: false,
@@ -73,6 +127,37 @@ describe('class and id rename', () => {
 		expect(applyChanges(htmlDocument, edit!.changes![htmlDocument.uri])).toBe(htmlText.replace('maps-je-portrait', 'maps-portrait'))
 	})
 
+	it.each([
+		['.a { &-b { &-c {} } }', `<div class="a a-b a-b-c"></div>`, '.a', 'renamed',
+			'.renamed { &-b { &-c {} } }', `<div class="renamed renamed-b renamed-b-c"></div>`],
+		['#a { &-b { &-c {} } }', `<div id="a-b-c"></div>`, '#a', 'renamed',
+			'#renamed { &-b { &-c {} } }', `<div id="renamed-b-c"></div>`],
+		['.a { &-b { &-c {} } }', `<div class="a-b a-b-c"></div>`, '&-b', '&-new',
+			'.a { &-new { &-c {} } }', `<div class="a-new a-new-c"></div>`],
+		['.a { &-b {} } .a-b { &-c {} }', `<div class="a-b-c"></div>`, '.a-b', 'a-new',
+			'.a { &-new {} } .a-new { &-c {} }', `<div class="a-new-c"></div>`],
+	])('propagates nested dependencies when renaming %s', async (scssText, htmlText, target, newName, expectedSCSS, expectedHTML) => {
+		let config = {
+			...CONFIGURATION,
+			activeHTMLFileExtensions: ['html'],
+			activeCSSFileExtensions: ['scss'],
+			enableGlobalEmbeddedCSS: false,
+		} as any
+		let options = {includeFileGlobPattern: '**/*.{html,scss}'}
+		let cssMap = new CSSServiceMap({all: () => []} as any, {} as any, options, config)
+		let htmlMap = new HTMLServiceMap({all: () => []} as any, {} as any, options, config)
+		htmlMap.bindCSSServiceMap(cssMap)
+		let scssDocument = TextDocument.create('file:///workspace/style.scss', 'scss', 1, scssText)
+		let htmlDocument = TextDocument.create('file:///workspace/index.html', 'html', 1, htmlText)
+		cssMap.trackOpenedDocument(scssDocument)
+		htmlMap.trackOpenedDocument(htmlDocument)
+		let offset = scssText.indexOf(target) + 1
+		let edit = await renameSelector(scssDocument, offset, newName, htmlMap, cssMap, config)
+
+		expect(applyChanges(scssDocument, edit!.changes![scssDocument.uri])).toBe(expectedSCSS)
+		expect(applyChanges(htmlDocument, edit!.changes![htmlDocument.uri])).toBe(expectedHTML)
+	})
+
 	it('renames every exact class occurrence without contextual narrowing', () => {
 		let htmlText = `<div class="old other" id="old"></div>`
 		let cssText = `.old {}\n.old.other {}\n#old {}`
@@ -80,9 +165,9 @@ describe('class and id rename', () => {
 		let htmlDocument = TextDocument.create('file:///workspace/index.html', 'html', 1, htmlText)
 		let cssDocument = TextDocument.create('file:///workspace/style.css', 'css', 1, cssText)
 		let jsDocument = TextDocument.create('file:///workspace/index.js', 'javascript', 1, jsText)
-		let htmlService = new HTMLService(htmlDocument, configuration)
-		let cssService = new CSSService(cssDocument, configuration)
-		let jsService = new HTMLService(jsDocument, configuration)
+		let htmlService = new HTMLService(htmlDocument, CONFIGURATION)
+		let cssService = new CSSService(cssDocument, CONFIGURATION)
+		let jsService = new HTMLService(jsDocument, CONFIGURATION)
 		let fromPart = htmlService.findPartAt(htmlText.indexOf('old'))!
 		let defMatchPart = PartConvertor.toDefinitionMode(fromPart)
 		let cssMap = Object.create(CSSServiceMap.prototype) as CSSServiceMap
@@ -104,8 +189,8 @@ describe('class and id rename', () => {
 		let cssText = `#old {}\n.old {}`
 		let htmlDocument = TextDocument.create('file:///workspace/index.html', 'html', 1, htmlText)
 		let cssDocument = TextDocument.create('file:///workspace/style.css', 'css', 1, cssText)
-		let htmlService = new HTMLService(htmlDocument, configuration)
-		let cssService = new CSSService(cssDocument, configuration)
+		let htmlService = new HTMLService(htmlDocument, CONFIGURATION)
+		let cssService = new CSSService(cssDocument, CONFIGURATION)
 		let fromPart = htmlService.findPartAt(htmlText.indexOf('old'))!
 		let defMatchPart = PartConvertor.toDefinitionMode(fromPart)
 		let cssMap = Object.create(CSSServiceMap.prototype) as CSSServiceMap
@@ -126,8 +211,8 @@ describe('class and id rename', () => {
 		let htmlText = `<div class="button-old link-old"></div>`
 		let scssDocument = TextDocument.create('file:///workspace/style.scss', 'scss', 1, scssText)
 		let htmlDocument = TextDocument.create('file:///workspace/index.html', 'html', 1, htmlText)
-		let scssService = new CSSService(scssDocument, configuration)
-		let htmlService = new HTMLService(htmlDocument, configuration)
+		let scssService = new CSSService(scssDocument, CONFIGURATION)
+		let htmlService = new HTMLService(htmlDocument, CONFIGURATION)
 		let fromPart = scssService.findDetailedPartAt(scssText.indexOf('&-old') + 2)!
 		let defMatchPart = PartConvertor.toDefinitionMode(fromPart)
 		let cssMap = Object.create(CSSServiceMap.prototype) as CSSServiceMap
@@ -149,8 +234,8 @@ describe('class and id rename', () => {
 		let htmlText = `<div id="item-old"></div>`
 		let scssDocument = TextDocument.create('file:///workspace/style.scss', 'scss', 1, scssText)
 		let htmlDocument = TextDocument.create('file:///workspace/index.html', 'html', 1, htmlText)
-		let scssService = new CSSService(scssDocument, configuration)
-		let htmlService = new HTMLService(htmlDocument, configuration)
+		let scssService = new CSSService(scssDocument, CONFIGURATION)
+		let htmlService = new HTMLService(htmlDocument, CONFIGURATION)
 		let fromPart = scssService.findDetailedPartAt(scssText.indexOf('&-old') + 2)!
 		let defMatchPart = PartConvertor.toDefinitionMode(fromPart)
 		let cssMap = Object.create(CSSServiceMap.prototype) as CSSServiceMap
@@ -180,7 +265,7 @@ describe('class and id rename', () => {
 
 	it('omits excluded tracked files from the workspace edit', async () => {
 		let config = {
-			...configuration,
+			...CONFIGURATION,
 			activeHTMLFileExtensions: ['html'],
 			activeCSSFileExtensions: ['css'],
 			ignoreSameNameCSSFile: false,
@@ -196,9 +281,9 @@ describe('class and id rename', () => {
 		let htmlMap = new HTMLServiceMap(documents, {} as any, options, config)
 		htmlMap.bindCSSServiceMap(cssMap)
 
-		let htmlDocument = TextDocument.create('file:///workspace/index.html', 'html', 1, `<div class="old"></div>`)
+		let htmlDocument = TextDocument.create('file:///workspace/index.html', 'html', 1, `<div class="old old-excluded"></div>`)
 		let cssDocument = TextDocument.create('file:///workspace/style.css', 'css', 1, `.old {}`)
-		let dependencyDocument = TextDocument.create('file:///workspace/node_modules/package/style.css', 'css', 1, `.old {}`)
+		let dependencyDocument = TextDocument.create('file:///workspace/node_modules/package/style.css', 'css', 1, `.old { &-excluded {} }`)
 		htmlMap.trackOpenedDocument(htmlDocument)
 		cssMap.trackOpenedDocument(cssDocument)
 		cssMap.trackOpenedDocument(dependencyDocument)
@@ -207,5 +292,6 @@ describe('class and id rename', () => {
 
 		expect(Object.keys(edit!.changes!)).toEqual([cssDocument.uri, htmlDocument.uri])
 		expect(edit!.changes![dependencyDocument.uri]).toBeUndefined()
+		expect(applyChanges(htmlDocument, edit!.changes![htmlDocument.uri])).toBe(`<div class="new old-excluded"></div>`)
 	})
 })

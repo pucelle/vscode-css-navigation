@@ -1,6 +1,11 @@
 # ChangeLog
 
 
+## [2.15.9]
+
+- Support nested class name renaming when parent prefix renamed.
+
+
 ## [2.15.8]
 
 - Fix the issue when renaming `&-xxx{}` while including more `&-...` inside.

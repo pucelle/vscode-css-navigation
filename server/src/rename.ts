@@ -9,6 +9,7 @@ import {
 	PartType,
 } from './languages'
 import {PartDocumentMatch} from './languages/services/base-service-map'
+import {CSSSelectorDetailedPart} from './languages/parts/part-css-selector-detailed'
 import {getPathExtension} from './utils'
 
 
@@ -67,7 +68,7 @@ export async function prepareRename(
 }
 
 
-/** Rename a class or id across every exact definition/reference occurrence. */
+/** Rename a class or id and the expanded suffix names that inherit its new name. */
 export async function rename(
 	document: TextDocument,
 	offset: number,
@@ -84,9 +85,22 @@ export async function rename(
 	validateNewName(fromPart, newName)
 
 	let defMatchPart = PartConvertor.toDefinitionMode(fromPart)
+	let replacements = makeSemanticReplacementMap(fromPart, newName)
+
+	let nestingMatches = [
+		...await cssServiceMap.getRenameNestingMatches(defMatchPart.type),
+		...await htmlServiceMap.getRenameNestingMatches(defMatchPart.type),
+	]
+
+	extendNestedReplacements(replacements, nestingMatches)
+
+	let expandedPart = new CSSSelectorDetailedPart(
+		defMatchPart.type, defMatchPart.rawText, -1, -1, [...replacements.keys()], true, 0,
+	)
+
 	let matches = [
-		...await cssServiceMap.findRenameMatches(defMatchPart, fromPart),
-		...await htmlServiceMap.findRenameMatches(defMatchPart, fromPart),
+		...await cssServiceMap.findRenameMatches(defMatchPart, expandedPart),
+		...await htmlServiceMap.findRenameMatches(defMatchPart, expandedPart),
 	].filter(match => {
 		let map = configuration.activeCSSFileExtensions.includes(getPathExtension(match.document.uri))
 			? cssServiceMap
@@ -94,7 +108,7 @@ export async function rename(
 		return !map.isRenameExcludedURI(match.document.uri)
 	})
 
-	return buildRenameWorkspaceEdit(fromPart, newName, matches)
+	return makeRenameWorkspaceEdit(replacements, matches)
 }
 
 
@@ -103,6 +117,12 @@ export function buildRenameWorkspaceEdit(fromPart: Part, newName: string, matche
 	validateNewName(fromPart, newName)
 
 	let replacements = makeSemanticReplacementMap(fromPart, newName)
+	return makeRenameWorkspaceEdit(replacements, matches)
+}
+
+
+/** Build deduplicated edits from all direct and inherited semantic replacements. */
+function makeRenameWorkspaceEdit(replacements: ReadonlyMap<string, string>, matches: readonly PartDocumentMatch[]): WorkspaceEdit | null {
 	let changes: Record<string, TextEdit[]> = {}
 	let seen = new Set<string>()
 
@@ -113,6 +133,10 @@ export function buildRenameWorkspaceEdit(fromPart: Part, newName: string, matche
 		}
 
 		let [start, end] = getRenameOffsets(part)
+		if (replacement === document.getText().slice(start, end)) {
+			continue
+		}
+
 		let key = `${document.uri}:${start}:${end}`
 		if (seen.has(key)) {
 			continue
@@ -131,6 +155,34 @@ export function buildRenameWorkspaceEdit(fromPart: Part, newName: string, matche
 }
 
 
+/** Follow actual &-suffix declarations, including dependencies defined in other files. */
+function extendNestedReplacements(replacements: Map<string, string>, matches: readonly PartDocumentMatch[]) {
+	let changed = true
+
+	while (changed) {
+		changed = false
+
+		for (let {part} of matches) {
+			let suffix = part.escapedText.slice(1)
+
+			for (let oldText of PartComparer.mayFormatted(part)) {
+				if (replacements.has(oldText) || !oldText.endsWith(suffix)) {
+					continue
+				}
+
+				let prefix = oldText.slice(0, -suffix.length)
+				let newPrefix = replacements.get(prefix)
+				if (newPrefix !== undefined) {
+					replacements.set(oldText, newPrefix + suffix)
+					changed = true
+				}
+			}
+		}
+	}
+}
+
+
+/** Identify class and id syntax supported by rename. */
 function getRenameKind(part: Part): 'class' | 'id' | null {
 	if (part.type === PartType.Class
 		|| part.type === PartType.CSSSelectorClass
@@ -152,11 +204,13 @@ function getRenameKind(part: Part): 'class' | 'id' | null {
 }
 
 
+/** Whether this selector uses a Sass parent reference. */
 function isNestingPart(part: Part): boolean {
 	return part.isSelectorDetailedType() && part.rawText.startsWith('&')
 }
 
 
+/** Validate the replacement while retaining nested-selector syntax. */
 function validateNewName(fromPart: Part, newName: string) {
 	if (isNestingPart(fromPart)) {
 		if (!/^&(?:[\w-]|\\.)+$/.test(newName)) {
@@ -169,6 +223,7 @@ function validateNewName(fromPart: Part, newName: string) {
 }
 
 
+/** Select the editable identifier, including & only for nested selectors. */
 function getRenameOffsets(part: Part): [number, number] {
 	if (isNestingPart(part)) {
 		return [part.start, part.end]
@@ -186,6 +241,7 @@ function getRenameOffsets(part: Part): [number, number] {
 }
 
 
+/** Map the source selector's expanded names to their requested replacements. */
 function makeSemanticReplacementMap(fromPart: Part, newName: string): Map<string, string> {
 	let defType = PartConvertor.typeToDefinition(fromPart.type)
 
@@ -218,6 +274,7 @@ function makeSemanticReplacementMap(fromPart: Part, newName: string): Map<string
 }
 
 
+/** Convert an expanded rename back to the local selector or reference syntax. */
 function makeReplacement(part: Part, replacements: ReadonlyMap<string, string>): string | null {
 	let defType = PartConvertor.typeToDefinition(part.type)
 	
@@ -237,14 +294,15 @@ function makeReplacement(part: Part, replacements: ReadonlyMap<string, string>):
 			return null
 		}
 
-		let suffix = part.rawText.slice(1)
+		let suffix = part.escapedText.slice(1)
 		let nestedReplacements = new Set(matched.map(oldText => {
 			let newText = replacements.get(oldText)!
 			if (!suffix || !oldText.endsWith(suffix)) {
 				throw new Error('A matching nested selector cannot represent the requested rename safely.')
 			}
 
-			let prefix = oldText.slice(0, -suffix.length)
+			let oldPrefix = oldText.slice(0, -suffix.length)
+			let prefix = replacements.get(oldPrefix) ?? oldPrefix
 			if (!newText.startsWith(prefix)) {
 				throw new Error('The requested name would change the meaning of a matching nested selector.')
 			}
