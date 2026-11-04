@@ -17,7 +17,6 @@ import {
 	Hover,
 	DocumentColorParams,
 	ColorInformation,
-	Diagnostic,
 	CodeLens,
 	CodeLensParams,
 	CodeActionParams,
@@ -40,6 +39,7 @@ import {getCodeLens} from './code-lens'
 import {GlobPathSharer} from './core/file-tracker/glob-path-sharer'
 import {getCodeActions} from './code-action'
 import {prepareRename, rename, PrepareRenameResult} from './rename'
+import {DiagnosticScheduler} from './diagnostic-scheduler'
 
 
 let connection: Connection = createConnection(ProposedFeatures.all)
@@ -151,7 +151,7 @@ connection.onInitialized(() => {
 			return await server.provideDocumentCSSVariableColors(params, Logger.getTimestamp())
 		}
 		catch (err) {
-			Logger.error(String(err))
+			Logger.error(err)
 			return []
 		}
 	})
@@ -175,6 +175,9 @@ class CSSNavigationServer {
 	private cssServiceMap: CSSServiceMap
 	private htmlServiceMap: HTMLServiceMap
 	private diagnosedVersionMap: Map<string, number> = new Map()
+
+	/** Shared queue for edit-driven and whole-workspace diagnostic refreshes. */
+	private diagnostics: DiagnosticScheduler
 
 	constructor(options: InitializationOptions) {
 		this.options = options
@@ -217,6 +220,16 @@ class CSSNavigationServer {
 		}, configuration)
 
 		this.htmlServiceMap.bindCSSServiceMap(this.cssServiceMap)
+		
+		this.diagnostics = new DiagnosticScheduler({
+			getDocument: uri => documents.get(uri),
+			diagnose: document => getDiagnostics(document, this.htmlServiceMap, this.cssServiceMap, configuration),
+			publish: (document, diagnostics) => connection.sendDiagnostics({
+				uri: document.uri,
+				version: document.version,
+				diagnostics,
+			}),
+		})
 
 
 		// All these events can't register for twice, or the first one will not work.
@@ -240,11 +253,13 @@ class CSSNavigationServer {
 			let map = this.pickServiceMap(event.document)
 			map?.onDocumentClosed(event.document)
 			this.diagnosedVersionMap.delete(event.document.uri)
+			this.diagnostics.close(event.document.uri)
+			void connection.sendDiagnostics({uri: event.document.uri, diagnostics: []}).catch(Logger.error)
 		})
 
 		connection.onDidChangeWatchedFiles((params) => {
-			void this.htmlServiceMap.onWatchedFileOrFolderChanged(params)
-			void this.cssServiceMap.onWatchedFileOrFolderChanged(params)
+			void this.htmlServiceMap.onWatchedFileOrFolderChanged(params).catch(Logger.error)
+			void this.cssServiceMap.onWatchedFileOrFolderChanged(params).catch(Logger.error)
 		})
 
 		Logger.log(`📁 Server for workspace "${path.basename(this.options.workspaceFolderPath)}" started.`)
@@ -477,10 +492,10 @@ class CSSNavigationServer {
 		}
 
 		if (shouldRefreshDiagnostics) {
-			for (let document of documents.all()) {
-				let diagnostics = await this.getClassNameDiagnostics(document)
-				void connection.sendDiagnostics({uri: document.uri, diagnostics: diagnostics ?? []})
-			}
+			await Promise.all(documents.all().map(document => {
+				this.diagnosedVersionMap.set(document.uri, document.version)
+				return this.diagnostics.schedule(document)
+			}))
 		}
 	}
 
@@ -496,62 +511,36 @@ class CSSNavigationServer {
 
 		let previousVersion = this.diagnosedVersionMap.get(document.uri)
 		let isChanged = previousVersion !== undefined && document.version > previousVersion
-		let fileCount = 0
 		let sharedCSSFragments = configuration.enableGlobalEmbeddedCSS
+		this.diagnosedVersionMap.set(document.uri, document.version)
+		let pending = this.diagnostics.schedule(document)
 
-		Logger.timeStart('diagnostic-of-' + document.uri)
-
-		try {
-			let diagnostics = await this.getClassNameDiagnostics(document)
-			if (diagnostics) {
-				void connection.sendDiagnostics({uri: document.uri, diagnostics})
-				fileCount++
+		// Queue related documents in the same drain; repeated edits replace pending work.
+		if (isChanged) {
+			if (isHTMLFile && configuration.enableClassNameReferenceDiagnostic) {
+				this.diagnoseMoreOfType(sharedCSSFragments ? 'any' : 'css', document.uri)
 			}
-
-			// Only when document content changed.
-			if (isChanged) {
-				if (isHTMLFile && configuration.enableClassNameReferenceDiagnostic) {
-					fileCount += await this.diagnoseMoreOfType(sharedCSSFragments ? 'any' : 'css')
-				}
-				else if (isCSSFile && configuration.enableClassNameDefinitionDiagnostic) {
-					fileCount += await this.diagnoseMoreOfType(sharedCSSFragments ? 'any' : 'html')
-				}
+			else if (isCSSFile && configuration.enableClassNameDefinitionDiagnostic) {
+				this.diagnoseMoreOfType(sharedCSSFragments ? 'any' : 'html', document.uri)
 			}
 		}
-		catch (err) {
-			Logger.error(String(err))
-		}
 
-		Logger.timeEnd('diagnostic-of-' + document.uri, fileCount > 0 ? `${fileCount} files get diagnosed` : null)
+		await pending
 	}
 
 	/** After a css file changed, you may need to re-diagnostic all html files. */
-	private async diagnoseMoreOfType(type: 'html' | 'css' | 'any'): Promise<number> {
-		let fileCount = 0
-
+	private diagnoseMoreOfType(type: 'html' | 'css' | 'any', sourceURI: string) {
 		for (let document of documents.all()) {
 			let documentExtension = getPathExtension(document.uri)
 			let isHTMLFile = configuration.activeHTMLFileExtensions.includes(documentExtension)
 			let isCSSFile = configuration.activeCSSFileExtensions.includes(documentExtension)
 
-			if (type === 'html' && !isHTMLFile || type === 'css' && !isCSSFile) {
+			if (document.uri === sourceURI || type === 'html' && !isHTMLFile || type === 'css' && !isCSSFile) {
 				continue
 			}
 
-			let diagnostics = await this.getClassNameDiagnostics(document)
-			if (diagnostics) {
-				void connection.sendDiagnostics({uri: document.uri, diagnostics})
-				fileCount++
-			}
+			void this.diagnostics.schedule(document)
 		}
-
-		return fileCount
-	}
-
-	/** Get all class name diagnostics of a document. */
-	private async getClassNameDiagnostics(document: TextDocument): Promise<Diagnostic[] | null> {
-		this.diagnosedVersionMap.set(document.uri, document.version)
-		return getDiagnostics(document, this.htmlServiceMap, this.cssServiceMap, configuration)
 	}
 }
 

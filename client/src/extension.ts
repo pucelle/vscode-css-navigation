@@ -1,8 +1,11 @@
 import * as path from 'path'
+import {readFile} from 'node:fs/promises'
 import * as vscode from 'vscode'
 import {LanguageClient, LanguageClientOptions, ServerOptions, TransportKind} from 'vscode-languageclient/node'
 import {getOutmostWorkspaceURI, getPathExtension, generateGlobPatternFromExtensions, getTimeMarker, fetchAsText} from './utils'
 import {shouldRestartForConfigurationChange} from './configuration'
+import {WorkspaceClient} from './workspace-client'
+import {IgnoreFileChange} from './ignore-file-change'
 
 
 /** Wire shape of the `definitions` / `references` server responses. */
@@ -186,7 +189,7 @@ export function activate(context: vscode.ExtensionContext): CSSNavigationExtensi
 
 /** Output interface to deactivate plugin. */
 export function deactivate(): Promise<void> {
-	return extension.stopAllClients()
+	return extension.dispose()
 }
 
 
@@ -197,8 +200,27 @@ export class CSSNavigationExtension {
 
 	private context: vscode.ExtensionContext
 	private config!: vscode.WorkspaceConfiguration
-	private clients: Map<string, LanguageClient> = new Map()
-	private gitIgnoreWatchers: Map<string, vscode.FileSystemWatcher> = new Map()
+
+	/** One lifecycle owner per workspace, retained through startup and shutdown. */
+	private clients = new Map<string, WorkspaceClient<LanguageClient>>()
+
+	/** Ignore observers live across individual server restarts. */
+	private ignoreFileWatchers = new Map<string, vscode.Disposable[]>()
+
+	/** Broad filesystem watchers owned by individual client instances. */
+	private clientResources = new Map<LanguageClient, vscode.Disposable[]>()
+
+	/** Workspaces being permanently stopped cannot be recreated by concurrent editor events. */
+	private stoppingWorkspaces = new Set<string>()
+
+	/** Suspend implicit starts while rebuilding all workspace clients. */
+	private suspended = false
+
+	/** Prevent late watcher notifications from reviving a deactivated extension. */
+	private disposed = false
+
+	/** Coalesce simultaneous configuration-driven full restarts. */
+	private restartingAll: Promise<void> | null = null
 
 	constructor(context: vscode.ExtensionContext) {
 		this.context = context
@@ -257,10 +279,22 @@ export class CSSNavigationExtension {
 			return
 		}
 
-		await Promise.all([...this.clients.entries()].map(async ([workspaceURI, client]) => {
-			const configuration = this.getConfigObject(vscode.Uri.parse(workspaceURI))
+		await Promise.all([...this.clients.entries()].map(async ([workspaceURI, lifecycle]) => {
+			if (this.suspended || this.disposed || this.stoppingWorkspaces.has(workspaceURI)) {
+				return
+			}
+
+			let configuration = this.getConfigObject(vscode.Uri.parse(workspaceURI))
+			let client = lifecycle.ensure()
+			if (!client) {
+				return
+			}
 
 			try {
+				await client.start()
+				if (this.suspended || this.disposed || this.stoppingWorkspaces.has(workspaceURI)) {
+					return
+				}
 				await client.sendNotification('workspace/didChangeConfiguration', {settings: configuration})
 			}
 			catch (err) {
@@ -303,7 +337,11 @@ export class CSSNavigationExtension {
 
 	/** Sync server with workspace folders. */
 	ensureClients() {
-		const searchAcrossWorkspaceFolders: boolean = this.config.get('searchAcrossWorkspaceFolders', false)
+		if (this.suspended || this.disposed) {
+			return
+		}
+
+		let searchAcrossWorkspaceFolders: boolean = this.config.get('searchAcrossWorkspaceFolders', false)
 
 		if (searchAcrossWorkspaceFolders) {
 			for (const workspaceFolder of vscode.workspace.workspaceFolders || []) {
@@ -319,28 +357,41 @@ export class CSSNavigationExtension {
 
 	/** Make sure client to be started for workspace folder. */
 	private ensureClientForWorkspace(workspaceFolder: vscode.WorkspaceFolder): LanguageClient | null {
-		const workspaceURI = workspaceFolder.uri.toString()
-		const workspaceURIs = (vscode.workspace.workspaceFolders || []).map(folder => folder.uri.toString())
-		const outmostWorkspaceURI = getOutmostWorkspaceURI(workspaceURI, workspaceURIs)
+		if (this.suspended || this.disposed) {
+			return null
+		}
+
+		let workspaceURI = workspaceFolder.uri.toString()
+		let workspaceURIs = (vscode.workspace.workspaceFolders || []).map(folder => folder.uri.toString())
+		let outmostWorkspaceURI = getOutmostWorkspaceURI(workspaceURI, workspaceURIs)
 
 		//was covered by another folder, stop it
 		if (outmostWorkspaceURI && workspaceURI !== outmostWorkspaceURI && this.clients.has(workspaceURI)) {
 			void this.stopClient(workspaceFolder)
 		}
 		
-		if (outmostWorkspaceURI && !this.clients.has(outmostWorkspaceURI)) {
-			const workspaceFolder = vscode.workspace.getWorkspaceFolder(vscode.Uri.parse(outmostWorkspaceURI))
-			if (workspaceFolder) {
-				void this.startClientFor(workspaceFolder)
-			}
-		}
-
-		if (outmostWorkspaceURI) {
-			return this.clients.get(outmostWorkspaceURI)!
-		}
-		else {
+		if (!outmostWorkspaceURI || this.stoppingWorkspaces.has(outmostWorkspaceURI)) {
 			return null
 		}
+
+		let lifecycle = this.clients.get(outmostWorkspaceURI)
+		if (!lifecycle) {
+			let folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.parse(outmostWorkspaceURI))
+			if (!folder) {
+				return null
+			}
+
+			lifecycle = new WorkspaceClient(
+				() => this.createClientFor(folder),
+				client => this.releaseClientResources(client),
+				error => this.reportClientError(folder, error),
+			)
+
+			this.clients.set(outmostWorkspaceURI, lifecycle)
+			this.watchGitIgnoreFile(folder)
+		}
+
+		return lifecycle.ensure()
 	}
 
 	/** If client and server is not exist for workspace, start it. */
@@ -366,30 +417,33 @@ export class CSSNavigationExtension {
 		return this.ensureClientForWorkspace(workspaceFolder)
 	}
 
-	/** Start client & server for workspace folder. */
-	private async startClientFor(workspaceFolder: vscode.WorkspaceFolder) {
-		const workspaceFolderPath = workspaceFolder.uri.fsPath
-		const activeHTMLFileExtensions: string[] = this.config.get('activeHTMLFileExtensions', [])
-		const activeCSSFileExtensions: string[] = this.config.get('activeCSSFileExtensions', [])
-		const searchAcrossWorkspaceFolders: boolean = this.config.get('searchAcrossWorkspaceFolders', false)
+	/** Create a client; its lifecycle owner controls asynchronous startup and disposal. */
+	private createClientFor(workspaceFolder: vscode.WorkspaceFolder): LanguageClient {
+		let workspaceFolderPath = workspaceFolder.uri.fsPath
+		let activeHTMLFileExtensions: string[] = this.config.get('activeHTMLFileExtensions', [])
+		let activeCSSFileExtensions: string[] = this.config.get('activeCSSFileExtensions', [])
+		let searchAcrossWorkspaceFolders: boolean = this.config.get('searchAcrossWorkspaceFolders', false)
 
-		const serverModule = this.context.asAbsolutePath(
+		let serverModule = this.context.asAbsolutePath(
 			path.join('server', 'out', 'server.js')
 		)
 		
 		// One port for only one server to debug should be ok.
-		const debugOptions = {execArgv: ["--nolazy", '--inspect=6009']}
+		let debugOptions = {execArgv: ["--nolazy", '--inspect=6009']}
 
-		const serverOptions: ServerOptions = {
+		let serverOptions: ServerOptions = {
 			run: {module: serverModule, transport: TransportKind.ipc},
 			debug: {module: serverModule, transport: TransportKind.ipc, options: debugOptions},
 		}
 
 		// To notify open / close / content changed for html & css files in specified range, and provide language service.
-		const htmlCSSPattern = generateGlobPatternFromExtensions([...activeHTMLFileExtensions, ...activeCSSFileExtensions])
-		const configuration = this.getConfigObject(workspaceFolder.uri)
+		let htmlCSSPattern = generateGlobPatternFromExtensions([...activeHTMLFileExtensions, ...activeCSSFileExtensions])
+		let configuration = this.getConfigObject(workspaceFolder.uri)
 
-		const clientOptions: LanguageClientOptions = {
+		let fileEvents = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(workspaceFolderPath, '**'))
+
+		let clientOptions: LanguageClientOptions = {
+			diagnosticCollectionName: 'css-navigation-' + workspaceFolder.uri.toString(),
 			documentSelector: [{
 				scheme: 'file',
 				//language: 'plaintext', //plaintext is not work, just ignore it if match all plaintext files
@@ -406,7 +460,7 @@ export class CSSNavigationExtension {
 				
 				// To notify the server workspace file or folder changes,
 				// no matter changes come from vscode or outside, and trigger `onDidChangeWatchedFiles`.
-				fileEvents: vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(workspaceFolderPath, `**`))
+				fileEvents,
 			},
 
 			initializationOptions: {
@@ -415,52 +469,70 @@ export class CSSNavigationExtension {
 			},
 		}
 
-		const client = new LanguageClient('css-navigation', 'CSS Navigation', serverOptions, clientOptions)
+		let client: LanguageClient
+		try {
+			client = new LanguageClient('css-navigation', 'CSS Navigation', serverOptions, clientOptions)
+		}
+		catch (error) {
+			fileEvents.dispose()
+			throw error
+		}
 
-		// Register before awaiting `start()`, so re-entrant `ensureClient*` calls reuse this client.
-		this.clients.set(workspaceFolder.uri.toString(), client)
+		this.clientResources.set(client, [fileEvents])
 
 		this.showChannelMessage(
 			getTimeMarker()
-			+ `📁 Client for workspace "${workspaceFolder.name}" started`
+			+ `📁 Client for workspace "${workspaceFolder.name}" starting`
 			+ (searchAcrossWorkspaceFolders ? ', and search across all workspace folders.' : '')
 		)
 
-		this.watchGitIgnoreFile(workspaceFolder)
-
-		// Since vscode-languageclient v8+, `start()` returns a promise; await it so a failed
-		// startup is surfaced here instead of becoming an unhandled rejection.
-		try {
-			await client.start()
-		}
-		catch (err) {
-			this.showChannelMessage(getTimeMarker() + `❌ Client for workspace "${workspaceFolder.name}" failed to start: ${String(err)}`)
-		}
+		return client
 	}
 
-	private async restartClient(workspaceFolder: vscode.WorkspaceFolder) {
-		await this.stopClient(workspaceFolder)
-		this.ensureClients()
+	/** Release a stopped client's watchers without touching a replacement's resources. */
+	private releaseClientResources(client: LanguageClient) {
+		for (let resource of this.clientResources.get(client) ?? []) {
+			resource.dispose()
+		}
+		this.clientResources.delete(client)
+	}
+
+	/** Preserve stacks and identify which workspace lifecycle failed. */
+	private reportClientError(workspaceFolder: vscode.WorkspaceFolder, error: unknown) {
+		let message = error instanceof Error ? error.stack ?? error.message : String(error)
+		this.showChannelMessage(getTimeMarker() + `❌ Client for workspace "${workspaceFolder.name}": ${message}`)
+	}
+
+	/** Coalesce restarts for changed ignore rules without dropping the lifecycle owner. */
+	private async restartClient(workspaceFolder: vscode.WorkspaceFolder, reason: string) {
+		let lifecycle = this.clients.get(workspaceFolder.uri.toString())
+		if (!lifecycle || this.suspended || this.disposed) {
+			return
+		}
+
+		this.showChannelMessage(getTimeMarker() + `Restarting workspace "${workspaceFolder.name}": ${reason}`)
+		await lifecycle.restart()
 	}
 
 	/** Stop one client and matched server. */
 	async stopClient(workspaceFolder: vscode.WorkspaceFolder) {
 		this.unwatchLastWatchedGitIgnoreFile(workspaceFolder)
 
-		const uri = workspaceFolder.uri.toString()
-		const client = this.clients.get(uri)
-		if (client) {
-			this.clients.delete(uri)
-
-			// Since vscode-languageclient v8+, `stop()` rejects if the client isn't running
-			// (e.g. it's still starting up). Guard and swallow so a restart can't be left half-done.
+		let uri = workspaceFolder.uri.toString()
+		let lifecycle = this.clients.get(uri)
+		if (lifecycle) {
+			this.stoppingWorkspaces.add(uri)
 			try {
-				if (client.needsStop()) {
-					await client.stop()
-				}
+				await lifecycle.stop()
 			}
 			catch (err) {
-				this.showChannelMessage(getTimeMarker() + `Error while stopping client for workspace folder "${workspaceFolder.name}": ${String(err)}`)
+				this.reportClientError(workspaceFolder, err)
+			}
+			finally {
+				if (this.clients.get(uri) === lifecycle) {
+					this.clients.delete(uri)
+				}
+				this.stoppingWorkspaces.delete(uri)
 			}
 
 			this.showChannelMessage(getTimeMarker() + `Client for workspace folder "${workspaceFolder.name}" stopped`)
@@ -474,49 +546,102 @@ export class CSSNavigationExtension {
 	
 	/** Restart all clients and servers. */
 	async restartAllClients() {
-		await this.stopAllClients()
-		this.ensureClients()
+		if (!this.restartingAll) {
+			this.showChannelMessage(getTimeMarker() + 'Restarting workspace clients: file-tracking configuration changed')
+			this.restartingAll = this.stopAllClients().finally(() => {
+				this.restartingAll = null
+				this.ensureClients()
+			})
+		}
+		return this.restartingAll
 	}
 
 	/** Stop all clients and servers. */
 	async stopAllClients() {
-		const promises: Promise<void>[] = []
+		let promises: Promise<void>[] = []
+		let wasSuspended = this.suspended
+		this.suspended = true
 
 		// Snapshot the keys, since `stopClient` mutates the map while we iterate.
-		for (const uri of [...this.clients.keys()]) {
-			const workspaceFolder = vscode.workspace.getWorkspaceFolder(vscode.Uri.parse(uri))
-			if (workspaceFolder) {
-				promises.push(this.stopClient(workspaceFolder))
+		for (let uri of [...this.clients.keys()]) {
+			let workspaceURI = vscode.Uri.parse(uri)
+
+			let workspaceFolder = vscode.workspace.getWorkspaceFolder(workspaceURI) ?? {
+				uri: workspaceURI,
+				name: path.basename(workspaceURI.fsPath),
+				index: 0,
 			}
+
+			promises.push(this.stopClient(workspaceFolder))
 		}
 
 		// Actually wait for every server to shut down before returning, so a following
 		// `ensureClients()` (on restart) can't spin up duplicate servers for the same folder.
-		await Promise.all(promises)
-		this.clients.clear()
+		try {
+			await Promise.all(promises)
+		}
+		finally {
+			this.suspended = wasSuspended
+		}
+	}
+
+	/** Stop clients and observers permanently during extension deactivation. */
+	async dispose() {
+		this.disposed = true
+		await this.stopAllClients()
+		for (let resources of this.ignoreFileWatchers.values()) {
+			for (let resource of resources) {
+				resource.dispose()
+			}
+		}
+		this.ignoreFileWatchers.clear()
 	}
 	
-	/** Only watch `.gitignore` in root directory. */
+	/** Observe configured root ignore files, ignoring Git events that do not change rules. */
 	private watchGitIgnoreFile(workspaceFolder: vscode.WorkspaceFolder) {
 		this.unwatchLastWatchedGitIgnoreFile(workspaceFolder)
+		let names = this.getConfigObject(workspaceFolder.uri).ignoreFilesBy
+		let resources: vscode.Disposable[] = []
 
-		const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(workspaceFolder.uri.fsPath, `.gitignore`))
-		const onGitIgnoreChange = () => {
-			void this.restartClient(workspaceFolder)
+		for (let name of new Set(names)) {
+			let watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(workspaceFolder.uri.fsPath, name))
+
+			let changes = new IgnoreFileChange(
+				() => this.readIgnoreFile(path.join(workspaceFolder.uri.fsPath, name)),
+				() => this.restartClient(workspaceFolder, `${name} rules changed`),
+				error => this.reportClientError(workspaceFolder, error),
+			)
+
+			watcher.onDidCreate(() => changes.notify())
+			watcher.onDidDelete(() => changes.notify())
+			watcher.onDidChange(() => changes.notify())
+			resources.push(watcher, changes)
 		}
 
-		watcher.onDidCreate(onGitIgnoreChange)
-		watcher.onDidDelete(onGitIgnoreChange)
-		watcher.onDidChange(onGitIgnoreChange)
-
-		this.gitIgnoreWatchers.set(workspaceFolder.uri.fsPath, watcher)
+		this.ignoreFileWatchers.set(workspaceFolder.uri.fsPath, resources)
 	}
 
-	/** unwatch `.gitignore`. */
+	/** Missing files have no rules; permission and other I/O failures remain visible. */
+	private async readIgnoreFile(filePath: string): Promise<string | null> {
+		try {
+			return await readFile(filePath, 'utf8')
+		}
+		catch (error) {
+			if (typeof error === 'object' && error !== null && 'code' in error
+				&& (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+			) {
+				return null
+			}
+			throw error
+		}
+	}
+
+	/** Dispose observers and remove ownership so late events cannot restart the folder. */
 	private unwatchLastWatchedGitIgnoreFile(workspaceFolder: vscode.WorkspaceFolder) {
-		const watcher = this.gitIgnoreWatchers.get(workspaceFolder.uri.fsPath)
-		if (watcher) {
-			watcher.dispose()
+		let resources = this.ignoreFileWatchers.get(workspaceFolder.uri.fsPath) ?? []
+		this.ignoreFileWatchers.delete(workspaceFolder.uri.fsPath)
+		for (let resource of resources) {
+			resource.dispose()
 		}
 	}
 }

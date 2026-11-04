@@ -4,6 +4,7 @@
 ## [2.15.9]
 
 - Support nested class name renaming when parent prefix renamed.
+- Avoid multiple changes cause server restart for multiple times and trigger errors.
 
 
 ## [2.15.8]

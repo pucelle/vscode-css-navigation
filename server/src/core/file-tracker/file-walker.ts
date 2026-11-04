@@ -1,6 +1,7 @@
 import * as fs from 'fs-extra'
 import * as path from 'path'
 import {Minimatch} from 'minimatch'
+import {isMissingFileError} from './file-error'
 
 
 export interface FileWalkerOptions {
@@ -56,7 +57,17 @@ class FileWalker {
 	}
 
 	private async *walkRecursively(relDir: string, ignoreRules: IgnoreRule[], count: {value: number}): AsyncGenerator<string> {
-		let fileNames = await fs.readdir(path.join(this.currentDir, relDir))
+		let fileNames: string[]
+
+		try {
+			fileNames = await fs.readdir(path.join(this.currentDir, relDir))
+		}
+		catch (error) {
+			if (!isMissingFileError(error)) {
+				throw error
+			}
+			return
+		}
 
 		for (let fileName of fileNames) {
 			if (this.isIgnoreFile(fileName)) {
@@ -78,6 +89,9 @@ class FileWalker {
 
 			let relPath = path.join(relDir, fileName)
 			let stat = await this.readStat(relPath)
+			if (!stat) {
+				continue
+			}
 
 			if (this.matchIgnoreRules(relPath, ignoreRules)) {
 				continue
@@ -99,14 +113,32 @@ class FileWalker {
 		return this.ignoreFileNames.includes(name)
 	}
 
-	private async readStat(relPath: string): Promise<fs.Stats> {
+	private async readStat(relPath: string): Promise<fs.Stats | null> {
 		let absPath = path.join(this.currentDir, relPath)
-		return this.followSymbolLinks ? await fs.stat(absPath) : await fs.lstat(absPath)
+		try {
+			return this.followSymbolLinks ? await fs.stat(absPath) : await fs.lstat(absPath)
+		}
+		catch (error) {
+			if (!isMissingFileError(error)) {
+				throw error
+			}
+			return null
+		}
 	}
 
 	private async parseIgnoreRules(relDir: string, fileName: string): Promise<IgnoreRule[]> {
 		let absPath = path.join(this.currentDir, relDir, fileName)
-		let text = await fs.readFile(absPath, 'utf8')
+		let text: string
+		
+		try {
+			text = await fs.readFile(absPath, 'utf8')
+		}
+		catch (error) {
+			if (!isMissingFileError(error)) {
+				throw error
+			}
+			return []
+		}
 
 		let globOptions = {
 			matchBase: true,

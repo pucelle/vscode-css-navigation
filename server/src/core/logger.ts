@@ -2,6 +2,17 @@ import {Connection, RemoteConsole} from 'vscode-languageserver'
 import {toDecimal} from '../utils'
 
 
+/** Independent timing handle, safe when operations have the same display name. */
+export interface LogTimer {
+
+	/** Operation label for debugging and instrumentation. */
+	readonly name: string
+
+	/** Monotonic timestamp captured by this invocation. */
+	readonly started: number
+}
+
+
 export namespace Logger {
 
 	let scopedConsole: Console | RemoteConsole = console
@@ -58,33 +69,25 @@ export namespace Logger {
 
 	/** Error level message. */
 	export function error(msg: unknown) {
-		scopedConsole.info(getTimeMarker() + '❌ ' + String(msg))
+		let text = msg instanceof Error ? msg.stack ?? msg.message : String(msg)
+		scopedConsole.error(getTimeMarker() + '❌ ' + text)
 	}
 
 
-
-	let startTimeMap: Map<string, number> = new Map()
-
+	/** Current monotonic time in milliseconds. */
 	export function getTimestamp(): number {
 		let time = process.hrtime()
 		return time[0] * 1000 + time[1] / 1000000
 	}
 
-	/** Start a new time counter with specified name. */
-	export function timeStart(name: string) {
-		startTimeMap.set(name, getTimestamp())
+	/** Start an independent time counter, even when the name is already in use. */
+	export function timeStart(name: string): LogTimer {
+		return {name, started: getTimestamp()}
 	}
 
-	/** End a time counter with specified name. */
-	export function timeEnd(name: string, message: string | null = null) {
-		let startTime = startTimeMap.get(name)
-		if (startTime === undefined) {
-			warn(`Timer "${name}" is not started`)
-			return
-		}
-
-		startTimeMap.delete(name)
-		let timeCost = Math.round(getTimestamp() - startTime)
+	/** Finish this invocation without touching another invocation's timer. */
+	export function timeEnd(timer: LogTimer, message: string | null = null) {
+		let timeCost = Math.round(getTimestamp() - timer.started)
 
 		if (message !== null) {
 			log('🕒 ' + message + ` in ${timeCost} ms`)
@@ -104,7 +107,7 @@ export namespace Logger {
 				result = await fn(args[0], startTime)
 			}
 			catch (err) {
-				error(String(err))
+				error(err)
 				return null
 			}
 

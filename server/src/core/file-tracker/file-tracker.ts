@@ -9,6 +9,7 @@ import {TrackingMap, TrackingReasonMask} from './tracking-map'
 import {TrackingTest} from './tracking-test'
 import {fetchAsText} from '../../utils'
 import {GlobPathSharer} from './glob-path-sharer'
+import {isMissingFileError} from './file-error'
 
 
 /** Specifies whether ignoring files by things specified in these files. */
@@ -39,7 +40,7 @@ export interface FileTrackerOptions {
 }
 
 /** Clean long-unused imported only or no reason sources every 5 mins. */
-const CheckUnUsedTimeInterval =  5 * 60 * 1000
+const CHECK_UNUSED_TIME_INTERVAL = 5 * 60 * 1000
 
 
 /** Class to track one type of files in a directory. */
@@ -83,7 +84,7 @@ export abstract class FileTracker {
 		}
 
 		// Clean long-unused imported only sources every 5mins.
-		setInterval(this.clearImportedOnlyResources.bind(this), CheckUnUsedTimeInterval)
+		setInterval(this.clearImportedOnlyResources.bind(this), CHECK_UNUSED_TIME_INTERVAL)
 	}
 
 	/** When document opened or content changed from vscode editor. */
@@ -102,7 +103,7 @@ export abstract class FileTracker {
 
 		// Since `onDidChangeWatchedFiles` event was triggered so frequently, we only do updating after saved.
 		if (!fresh && this.updating) {
-			void this.updateURI(document.uri)
+			void this.updateURI(document.uri).catch(Logger.error)
 		}
 	}
 
@@ -118,6 +119,9 @@ export abstract class FileTracker {
 		for (let change of params.changes) {
 			let uri = change.uri
 			let fsPath = URI.parse(uri).fsPath
+			if (/[\\/]\.git(?:[\\/]|$)/.test(fsPath)) {
+				continue
+			}
 
 			// New file or folder.
 			if (change.type === FileChangeType.Created) {
@@ -130,17 +134,22 @@ export abstract class FileTracker {
 					return
 				}
 
-				void this.tryTrackFileOrFolder(fsPath, TrackingReasonMask.Included)
+				void this.tryTrackFileOrFolder(fsPath, TrackingReasonMask.Included).catch(Logger.error)
 			}
 
 			// File or folder that content changed.
 			else if (change.type === FileChangeType.Changed) {
-				if (await fs.pathExists(fsPath)) {
+				try {
 					let stat = await fs.stat(fsPath)
 					if (stat && stat.isFile()) {
 						if (this.test.shouldTrackPath(fsPath)) {
 							this.trackPath(fsPath, TrackingReasonMask.Included)
 						}
+					}
+				}
+				catch (error) {
+					if (!isMissingFileError(error)) {
+						Logger.error(error)
 					}
 				}
 			}
@@ -159,11 +168,16 @@ export abstract class FileTracker {
 			return
 		}
 
-		if (!await fs.pathExists(fsPath)) {
+		let stat: fs.Stats
+		try {
+			stat = await fs.stat(fsPath)
+		}
+		catch (error) {
+			if (!isMissingFileError(error)) {
+				throw error
+			}
 			return
 		}
-
-		let stat = await fs.stat(fsPath)
 		if (stat.isDirectory()) {
 			await this.tryTrackFolder(fsPath, reason)
 		}
@@ -244,7 +258,7 @@ export abstract class FileTracker {
 		this.onFileTracked(uri)
 
 		if (this.updating) {
-			void this.updateURI(uri)
+			void this.updateURI(uri).catch(Logger.error)
 		}
 	}
 
@@ -263,7 +277,7 @@ export abstract class FileTracker {
 		this.onFileExpired(uri)
 
 		if (this.updating) {
-			void this.updateURI(uri)
+			void this.updateURI(uri).catch(Logger.error)
 		}
 	}
 
@@ -305,9 +319,14 @@ export abstract class FileTracker {
 		else {
 	
 			this.updating = this.doUpdating()
-			await this.updating
-			this.updating = null
-			this.trackingMap.setAllFresh(true)
+			try {
+				await this.updating
+				let allFresh = this.trackingMap.getURIs().every(uri => this.trackingMap.isFresh(uri))
+				this.trackingMap.setAllFresh(allFresh)
+			}
+			finally {
+				this.updating = null
+			}
 		}
 
 		this.resetReleaseTimeout()
@@ -333,34 +352,35 @@ export abstract class FileTracker {
 			await this.loadStartData()
 		}
 
-				
-		Logger.timeStart(this.identifier + '-update')
-
-		for (let uri of this.trackingMap.getURIs()) {
-			if (!this.trackingMap.isFresh(uri)) {
-
-				// Note here not wait it.
-				void this.updateURI(uri)
-			}
-		}
-
-		let loopCount = 0
+		let timer = Logger.timeStart(this.identifier + '-update')
 		let updatedFileCount = 0
 
-		// May track more files and push more promises when updating.
-		while (this.updatePromiseMap.size > 0 && loopCount++ < 10) {
-			let allPromises = [...this.updatePromiseMap.values()]
+		try {
+			for (let uri of this.trackingMap.getURIs()) {
+				if (!this.trackingMap.isFresh(uri)) {
 
-			for (let promise of allPromises) {
-				await promise
+					// Note here not wait it.
+					void this.updateURI(uri).catch(Logger.error)
+				}
 			}
 
-			updatedFileCount += allPromises.length
-			await Promise.resolve()
-		}
+			let loopCount = 0
 
-		this.onAfterUpdated()
-		Logger.timeEnd(this.identifier + '-update', updatedFileCount > 0 ? `${updatedFileCount} files loaded` : null)
+			// May track more files and push more promises when updating.
+			while (this.updatePromiseMap.size > 0 && loopCount++ < 10) {
+				let allPromises = [...this.updatePromiseMap.values()]
+
+				await Promise.all(allPromises)
+
+				updatedFileCount += allPromises.length
+				await Promise.resolve()
+			}
+
+			this.onAfterUpdated()
+		}
+		finally {
+			Logger.timeEnd(timer, updatedFileCount > 0 ? `${updatedFileCount} files loaded` : null)
+		}
 	}
 
 	/** Do more after updated. */
@@ -368,32 +388,36 @@ export abstract class FileTracker {
 
 	/** Load all files inside `startPath` and `alwaysIncludeGlobPattern`, and also all opened documents. */
 	private async loadStartData() {
-		Logger.timeStart(this.identifier + '-track')
-
-		for (let document of this.documents.all()) {
-			if (this.test.shouldTrackURI(document.uri)) {
-				this.trackOpenedDocument(document)
-			}
-		}
-
-		if (this.alwaysIncludeGlobSharer) {
-			let alwaysIncludePaths = await this.alwaysIncludeGlobSharer.get()
-
-			for (let filePath of alwaysIncludePaths) {
-
-				// Normalize it.
-				filePath = URI.file(filePath).fsPath
-
-				if (this.test.shouldIncludePath(filePath)) {
-					this.trackPath(filePath, TrackingReasonMask.Included)
+		let timer = Logger.timeStart(this.identifier + '-track')
+		
+		try {
+			for (let document of this.documents.all()) {
+				if (this.test.shouldTrackURI(document.uri)) {
+					this.trackOpenedDocument(document)
 				}
 			}
+
+			if (this.alwaysIncludeGlobSharer) {
+				let alwaysIncludePaths = await this.alwaysIncludeGlobSharer.get()
+
+				for (let filePath of alwaysIncludePaths) {
+
+					// Normalize it.
+					filePath = URI.file(filePath).fsPath
+
+					if (this.test.shouldIncludePath(filePath)) {
+						this.trackPath(filePath, TrackingReasonMask.Included)
+					}
+				}
+			}
+
+			await this.tryTrackFileOrFolder(this.startPath!, TrackingReasonMask.Included)
+
+			this.startDataLoaded = true
 		}
-
-		await this.tryTrackFileOrFolder(this.startPath!, TrackingReasonMask.Included)
-
-		Logger.timeEnd(this.identifier + '-track', `${this.trackingMap.size()} files tracked`)
-		this.startDataLoaded = true
+		finally {
+			Logger.timeEnd(timer, `${this.trackingMap.size()} files tracked`)
+		}
 	}
 
 	/** Update one file, returns whether updated. */
@@ -406,8 +430,12 @@ export abstract class FileTracker {
 			promise = this.doingUpdateURI(uri)
 			this.updatePromiseMap.set(uri, promise)
 
-			await promise
-			this.updatePromiseMap.delete(uri)
+			try {
+				await promise
+			}
+			finally {
+				this.updatePromiseMap.delete(uri)
+			}
 		}
 
 		return true
@@ -421,13 +449,27 @@ export abstract class FileTracker {
 
 		let document = this.trackingMap.getDocument(uri)
 		if (!document) {
-			document = await this.loadDocument(uri)
+			let loaded = await this.loadDocument(uri)
+			
+			if (!this.trackingMap.has(uri)) {
+				return
+			}
+
+			document = this.trackingMap.getDocument(uri) ?? loaded
 			this.trackingMap.setDocument(uri, document)
 		}
 
 		if (document) {
+			let version = document.version
 			await this.parseDocument(uri, document)
-			this.trackingMap.setFresh(uri, true)
+
+			if (this.trackingMap.has(uri) && this.trackingMap.getDocument(uri)?.version === version) {
+				this.trackingMap.setFresh(uri, true)
+			}
+			else if (this.trackingMap.has(uri) && !this.trackingMap.getDocument(uri)) {
+				this.trackingMap.setFresh(uri, true)
+			}
+
 			Logger.log(`📃 ${decodeURIComponent(uri)} loaded`)
 		}
 	}
@@ -448,7 +490,7 @@ export abstract class FileTracker {
 				document = TextDocument.create(myURI, languageId, 1, text)
 			}
 			catch (err) {
-				console.error(err)
+				Logger.error(err)
 			}
 		}
 		else if (protocol === 'file') {
@@ -457,7 +499,9 @@ export abstract class FileTracker {
 				document = TextDocument.create(uri, languageId, 1, text)
 			}
 			catch (err) {
-				console.error(err)
+				if (!isMissingFileError(err)) {
+					Logger.error(err)
+				}
 			}
 		}
 
@@ -498,7 +542,7 @@ export abstract class FileTracker {
 
 	/** Clean imported only resource. */
 	protected clearImportedOnlyResources() {
-		let timestamp = Logger.getTimestamp() - CheckUnUsedTimeInterval
+		let timestamp = Logger.getTimestamp() - CHECK_UNUSED_TIME_INTERVAL
 		let uris = [...this.trackingMap.walkInActiveAndExpiredURIs(timestamp)]
 
 		if (uris.length === 0) {
