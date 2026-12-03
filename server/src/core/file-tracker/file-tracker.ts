@@ -10,6 +10,7 @@ import {TrackingTest} from './tracking-test'
 import {fetchAsText} from '../../utils'
 import {GlobPathSharer} from './glob-path-sharer'
 import {isMissingFileError} from './file-error'
+import {TargetedFileWatches} from './targeted-file-watches'
 
 
 /** Specifies whether ignoring files by things specified in these files. */
@@ -37,6 +38,12 @@ export interface FileTrackerOptions {
 
 	/** If not use service after some milliseconds, release all resources. */
 	releaseTimeoutMs?: number
+
+	/** Client excludes which may suppress events from the recursive workspace watcher. */
+	watcherExcludePatterns?: readonly string[]
+
+	/** Watch targeted files directly on the server filesystem. */
+	watchTargetedFiles?: boolean
 }
 
 /** Clean long-unused imported only or no reason sources every 5 mins. */
@@ -54,6 +61,12 @@ export abstract class FileTracker {
 	readonly maxFileCount: number
 	readonly releaseTimeoutMs: number
 	readonly trackingMap: TrackingMap = new TrackingMap()
+
+	/** Files whose disk changes need a targeted watcher and metadata fallback. */
+	private readonly targetedWatches: TargetedFileWatches | null
+
+	/** Files reached through an import, direct lookup or always-include glob. */
+	private readonly outsideScanURIs = new Set<string>()
 
 	protected abstract identifier: string
 	protected test: TrackingTest
@@ -78,6 +91,7 @@ export abstract class FileTracker {
 		this.releaseTimeoutMs = options.releaseTimeoutMs ?? Infinity
 
 		this.test = new TrackingTest(options)
+		this.targetedWatches = options.watchTargetedFiles ? new TargetedFileWatches(uri => this.expireClosedFile(uri)) : null
 
 		if (this.startPath) {
 			this.startDataLoaded = false
@@ -90,9 +104,7 @@ export abstract class FileTracker {
 	/** When document opened or content changed from vscode editor. */
 	onDocumentOpenOrContentChanged(document: TextDocument) {
 
-		// No need to handle file opening because we have preloaded all the files.
-		// Open and changed event will be distinguished by document version later.
-		if (this.trackingMap.has(document.uri) || this.test.shouldTrackURI(document.uri)) {
+		if (this.trackingMap.has(document.uri) || this.test.shouldTrackOpenedURI(document.uri)) {
 			this.trackOpenedDocument(document)
 		}
 	}
@@ -123,15 +135,18 @@ export abstract class FileTracker {
 				continue
 			}
 
+			// Already tracked dependencies can be excluded from the workspace scan.
+			if (this.trackingMap.has(uri) && (change.type !== FileChangeType.Deleted || this.targetedWatches?.has(uri))) {
+				this.expireClosedFile(uri)
+				continue
+			}
+
 			// New file or folder.
 			if (change.type === FileChangeType.Created) {
 
 				// If haven't loaded whole workspace, no need to load newly created.
-				// An issue for `@import ...` resources:
-				// It's common that we import resources inside `node_modules`,
-				// but we can't get notifications when those files changed outside of vscode.
 				if (!this.startDataLoaded) {
-					return
+					continue
 				}
 
 				void this.tryTrackFileOrFolder(fsPath, TrackingReasonMask.Included).catch(Logger.error)
@@ -209,6 +224,14 @@ export abstract class FileTracker {
 
 	/** Track more uri, normally imported uri. */
 	trackMoreURI(uri: string, reason: TrackingReasonMask | 0 = 0) {
+		let currentReason = this.trackingMap.getReason(uri) ?? 0
+		if (this.targetedWatches && !(currentReason & TrackingReasonMask.Included)) {
+			this.outsideScanURIs.add(uri)
+			if (this.trackingMap.has(uri)) {
+				this.updateTargetedWatch(uri)
+			}
+		}
+
 		this.trackURI(uri, reason)
 	}
 
@@ -230,6 +253,8 @@ export abstract class FileTracker {
 
 	/** Untrack a file by uri. */
 	protected untrackURI(uri: string) {
+		this.targetedWatches?.delete(uri)
+		this.outsideScanURIs.delete(uri)
 		this.trackingMap.delete(uri)
 		this.afterFileUntracked(uri)
 	}
@@ -255,6 +280,7 @@ export abstract class FileTracker {
 
 	/** After tracked a new file, will check if it's fresh. */
 	private afterNewFileTracked(uri: string) {
+		this.updateTargetedWatch(uri)
 		this.onFileTracked(uri)
 
 		if (this.updating) {
@@ -264,10 +290,30 @@ export abstract class FileTracker {
 
 	/** After file or folder deleted from disk. */
 	private afterDirDeleted(deletedURI: string) {
+		let directoryPrefix = deletedURI.endsWith('/') ? deletedURI : deletedURI + '/'
 		for (let uri of this.trackingMap.getURIs()) {
-			if (uri.startsWith(deletedURI)) {
-				this.untrackURI(uri)
+			if (uri === deletedURI || uri.startsWith(directoryPrefix)) {
+				if (this.targetedWatches?.has(uri)) {
+					this.expireClosedFile(uri)
+				}
+				else {
+					this.untrackURI(uri)
+				}
 			}
+		}
+	}
+
+	/** Disk notifications never replace the buffer of an open document. */
+	private expireClosedFile(uri: string) {
+		if (this.trackingMap.has(uri) && !this.trackingMap.getDocument(uri)) {
+			this.expireURI(uri)
+		}
+	}
+
+	/** Invalidate a tracked disk file or a dependency whose editor closed. */
+	private expireURI(uri: string) {
+		if (this.trackingMap.expire(uri)) {
+			this.afterFileExpired(uri)
 		}
 	}
 
@@ -283,10 +329,17 @@ export abstract class FileTracker {
 
 	/** After file get closed, decide whether untrack it. */
 	private afterFileClosed(uri: string) {
+		if (!this.trackingMap.getDocument(uri)) {
+			return
+		}
+
 		this.trackingMap.removeReason(uri, TrackingReasonMask.Opened)
 
-		if (!this.trackingMap.has(uri)) {
-			this.afterFileUntracked(uri)
+		if (this.trackingMap.getReason(uri)) {
+			this.expireURI(uri)
+		}
+		else {
+			this.untrackURI(uri)
 		}
 	}
 
@@ -306,9 +359,59 @@ export abstract class FileTracker {
 	protected onFileUntracked(_uri: string) {}
 
 
+	/** Reconcile watches when the user changes VS Code's file watcher exclusions. */
+	updateWatcherExcludePatterns(patterns: readonly string[]) {
+		this.test.setWatcherExcludePatterns(patterns)
+		for (let uri of this.trackingMap.getURIs()) {
+			this.updateTargetedWatch(uri)
+		}
+	}
+
+	/** Watch files already tracked through a path the recursive watcher may miss. */
+	private updateTargetedWatch(uri: string) {
+		if (!this.targetedWatches) {
+			return
+		}
+
+		let file = URI.parse(uri)
+		if (file.scheme !== 'file' || /[\\/]\.git(?:[\\/]|$)/.test(file.fsPath)) {
+			return
+		}
+
+		let targeted = this.outsideScanURIs.has(uri)
+			|| this.test.matchesExcludePath(file.fsPath)
+			|| this.test.matchesWatcherExcludePath(file.fsPath)
+		if (targeted) {
+			if (this.targetedWatches.add(uri)) {
+				this.expireURI(uri)
+			}
+		}
+		else {
+			this.targetedWatches.delete(uri)
+		}
+	}
+
+	/** Fall back to disk metadata when a targeted watcher misses an external edit. */
+	private async checkTrackedDiskFile(uri: string) {
+		if (!this.targetedWatches || !this.trackingMap.has(uri) || this.trackingMap.getDocument(uri)) {
+			return
+		}
+
+		if (await this.targetedWatches.hasChanged(uri)) {
+			this.expireClosedFile(uri)
+		}
+	}
+
 
 	/** Ensure all the content be fresh. */
 	async beFresh() {
+		if (this.targetedWatches) {
+			let uris = [...this.targetedWatches.keys()]
+			if (uris.length > 0) {
+				await Promise.all(uris.map(uri => this.checkTrackedDiskFile(uri)))
+			}
+		}
+
 		if (this.trackingMap.allFresh) {
 			return
 		}
@@ -337,6 +440,10 @@ export abstract class FileTracker {
 	 * Normally use this only for imported sources.
 	 */
 	async uriBeFresh(uri: string) {
+		if (this.targetedWatches?.has(uri)) {
+			await this.checkTrackedDiskFile(uri)
+		}
+
 		if (!this.trackingMap.has(uri)) {
 			return
 		}
@@ -392,9 +499,7 @@ export abstract class FileTracker {
 		
 		try {
 			for (let document of this.documents.all()) {
-				if (this.test.shouldTrackURI(document.uri)) {
-					this.trackOpenedDocument(document)
-				}
+				this.onDocumentOpenOrContentChanged(document)
 			}
 
 			if (this.alwaysIncludeGlobSharer) {
@@ -406,7 +511,7 @@ export abstract class FileTracker {
 					filePath = URI.file(filePath).fsPath
 
 					if (this.test.shouldIncludePath(filePath)) {
-						this.trackPath(filePath, TrackingReasonMask.Included)
+						this.trackMoreURI(URI.file(filePath).toString(), TrackingReasonMask.Included)
 					}
 				}
 			}
@@ -443,30 +548,41 @@ export abstract class FileTracker {
 
 	/** Doing update and returns a promise. */
 	private async doingUpdateURI(uri: string) {
-		if (!this.trackingMap.has(uri)) {
+		let revision = this.trackingMap.getRevision(uri)
+		if (!revision) {
 			return
 		}
 
 		let document = this.trackingMap.getDocument(uri)
 		if (!document) {
-			let loaded = await this.loadDocument(uri)
-			
-			if (!this.trackingMap.has(uri)) {
+			let exists = this.targetedWatches?.has(uri) ? await this.targetedWatches.capture(uri) : true
+			let loaded = exists ? await this.loadDocument(uri) : null
+			let currentRevision = this.trackingMap.getRevision(uri)
+			if (!currentRevision) {
 				return
 			}
 
-			document = this.trackingMap.getDocument(uri) ?? loaded
-			this.trackingMap.setDocument(uri, document)
+			document = this.trackingMap.getDocument(uri)
+			if (document) {
+				revision = currentRevision
+			}
+			else if (revision === currentRevision) {
+				document = loaded
+				if (!exists) {
+					// Keep the dependency and its watcher for recreation at the same path.
+					this.onFileExpired(uri)
+					this.trackingMap.setImported([], uri)
+					this.trackingMap.setFresh(uri, true)
+				}
+			}
 		}
 
 		if (document) {
-			let version = document.version
-			await this.parseDocument(uri, document)
+			// LSP reuses the editor document object for later edits.
+			let snapshot = TextDocument.create(document.uri, document.languageId, document.version, document.getText())
+			await this.parseDocument(uri, snapshot)
 
-			if (this.trackingMap.has(uri) && this.trackingMap.getDocument(uri)?.version === version) {
-				this.trackingMap.setFresh(uri, true)
-			}
-			else if (this.trackingMap.has(uri) && !this.trackingMap.getDocument(uri)) {
+			if (this.trackingMap.getRevision(uri) === revision) {
 				this.trackingMap.setFresh(uri, true)
 			}
 
@@ -532,6 +648,8 @@ export abstract class FileTracker {
 		}
 
 		this.startDataLoaded = false
+		this.targetedWatches?.clear()
+		this.outsideScanURIs.clear()
 		this.trackingMap.clear()
 
 		Logger.log(`⏰ All ${size} long-unused resources released`)

@@ -1,0 +1,13 @@
+{
+	"CSSNavigation.excludeGlobPatterns": [
+		"**/node_modules/**",
+		"**/bower_components/**",
+		"**/vendor/**",
+		"**/coverage/**",
+		"**/watcher-ignored/**"
+	],
+	"files.watcherExclude": {
+		"**/node_modules/test-module/**": true,
+		"**/watcher-ignored/**": true
+	}
+}

@@ -1,6 +1,11 @@
 # ChangeLog
 
 
+## [2.15.10]
+
+- When imported stylesheets from `node_modules`, can correctly track it.
+
+
 ## [2.15.9]
 
 - Support nested class name renaming when parent prefix renamed.

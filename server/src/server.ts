@@ -200,6 +200,8 @@ class CSSNavigationServer {
 			alwaysIncludeGlobSharer,
 			startPath,
 			ignoreFilesBy: configuration.ignoreFilesBy as Ignore[],
+			watcherExcludePatterns: configuration.watcherExcludePatterns,
+			watchTargetedFiles: true,
 
 			// By default track at most 1000 html like files.
 			maxFileCount,
@@ -214,6 +216,8 @@ class CSSNavigationServer {
 			alwaysIncludeGlobSharer,
 			startPath,
 			ignoreFilesBy: configuration.ignoreFilesBy as Ignore[],
+			watcherExcludePatterns: configuration.watcherExcludePatterns,
+			watchTargetedFiles: true,
 
 			// By default track at most 1000 css files.
 			maxFileCount,
@@ -476,6 +480,12 @@ class CSSNavigationServer {
 
 	/** Apply settings that don't require rebuilding the tracked workspace. */
 	async onUpdatedConfiguration(nextConfiguration: Configuration) {
+		let watcherExcludes = nextConfiguration.watcherExcludePatterns ?? []
+		if (!sameStringArray(configuration.watcherExcludePatterns ?? [], watcherExcludes)) {
+			this.htmlServiceMap.updateWatcherExcludePatterns(watcherExcludes)
+			this.cssServiceMap.updateWatcherExcludePatterns(watcherExcludes)
+		}
+
 		let didIgnoredClassNamesChange = !sameStringArray(
 			configuration.diagnosticIgnoredClassNames,
 			nextConfiguration.diagnosticIgnoredClassNames,

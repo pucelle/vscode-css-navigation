@@ -21,6 +21,7 @@ interface Configuration {
 	activeHTMLFileExtensions: string[]
 	activeCSSFileExtensions: string[]
 	excludeGlobPatterns: string[]
+	watcherExcludePatterns?: string[]
 	alwaysIncludeGlobPatterns: string[]
 	jsClassNameReferenceNames: string[]
 	diagnosticIgnoredClassNames: string[]

@@ -1,0 +1,273 @@
+{
+	"name": "vscode-css-navigation",
+	"displayName": "CSS Navigation",
+	"description": "Provides CSS Completion, Finding Definition, Finding References, Diagnostic, Hover, Workspace Symbols services for HTML, JS, TS, JSX, Vue and more languages across whole workspace",
+	"icon": "images/logo.png",
+	"version": "2.15.9",
+	"license": "MIT",
+	"publisher": "pucelle",
+	"homepage": "https://github.com/pucelle/vscode-css-navigation",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/pucelle/vscode-css-navigation.git"
+	},
+	"bugs": {
+		"url": "https://github.com/pucelle/vscode-css-navigation/issues"
+	},
+	"engines": {
+		"vscode": "^1.91.0"
+	},
+	"categories": [
+		"Programming Languages"
+	],
+	"keywords": [
+		"CSS",
+		"CSS Goto Definition",
+		"CSS Peek Definition",
+		"CSS Completion",
+		"CSS Workspace Symbol",
+		"CSS Find References",
+		"CSS Hover",
+		"CSS Variable",
+		"Sass, Less"
+	],
+	"activationEvents": [
+		"onLanguage"
+	],
+	"main": "./client/out/extension",
+	"contributes": {
+		"configurationDefaults": {
+			"[javascript]": {
+				"editor.defaultColorDecorators": "always"
+			},
+			"[javascriptreact]": {
+				"editor.defaultColorDecorators": "always"
+			},
+			"[typescript]": {
+				"editor.defaultColorDecorators": "always"
+			},
+			"[typescriptreact]": {
+				"editor.defaultColorDecorators": "always"
+			}
+		},
+		"configuration": {
+			"type": "object",
+			"title": "CSS Navigation",
+			"properties": {
+				"CSSNavigation.enableGoToDefinition": {
+					"type": "boolean",
+					"default": true,
+					"description": "Whether to enable `go to definition` feature by clicking `F12` in HTML files."
+				},
+				"CSSNavigation.enableWorkspaceSymbols": {
+					"type": "boolean",
+					"default": true,
+					"description": "Whether to enable searching class and id name across workspace by clicking `Ctrl + T`."
+				},
+				"CSSNavigation.enableCompletions": {
+					"type": "boolean",
+					"default": true,
+					"description": "Whether to enable id and class name and other completions in HTML and CSS files."
+				},
+				"CSSNavigation.enableCustomTagCompletion": {
+					"type": "boolean",
+					"default": true,
+					"description": "Whether to enable custom tag completion in HTML and CSS files, also needs `enableCompletions` to be `true` to enable."
+				},
+				"CSSNavigation.disableOwnCSSVariableCompletion": {
+					"type": "boolean",
+					"default": false,
+					"description": "Whether to disable css variable completion within a single css document, to make it not repeat with vscode itself generated completions. Note set it to `true` will also disable css variable completion within functions like `color-mix()`, and css variable value preview in completion list. default value is `false`."
+				},
+				"CSSNavigation.enableFindAllReferences": {
+					"type": "boolean",
+					"default": true,
+					"description": "Whether to enable searching CSS selector references in HTML files."
+				},
+				"CSSNavigation.enableHover": {
+					"type": "boolean",
+					"default": true,
+					"description": "Whether to enable CSS selector hover comment message in HTML files."
+				},
+				"CSSNavigation.enableCSSVariableColorPreview": {
+					"type": "boolean",
+					"default": true,
+					"description": "Whether to enable CSS variable color preview. If enabled, a color preview box is shown beside color-type CSS variables."
+				},
+				"CSSNavigation.enableClassNameDefinitionDiagnostic": {
+					"type": "boolean",
+					"default": false,
+					"description": "Whether to enable class name definition diagnostic - if can't find definition for a class name in a HTML file, will show a warn message."
+				},
+				"CSSNavigation.enableClassNameReferenceDiagnostic": {
+					"type": "boolean",
+					"default": false,
+					"description": "Whether to enable class name reference diagnostic - if can't find any reference for a class name in a CSS file, will show a warn message."
+				},
+				"CSSNavigation.jsClassNameReferenceNames": {
+					"type": "array",
+					"default": [
+						"*ClassName*",
+						"*class_name*"
+					],
+					"items": {
+						"type": "string"
+					},
+					"description": "JS variable names or property names which used for referencing existing class names, can use `*` to wild match `0~n` word characters."
+				},
+				"CSSNavigation.diagnosticIgnoredClassNames": {
+					"type": "array",
+					"default": [],
+					"items": {
+						"type": "string"
+					},
+					"description": "Class names to exclude from missing-definition and missing-reference diagnostics. Names may omit the leading dot and use `*` as a wildcard."
+				},
+				"CSSNavigation.enableDefinitionCodeLens": {
+					"type": "boolean",
+					"default": false,
+					"description": "Whether to enable CSS class name definition code lens, which will show class name definition count."
+				},
+				"CSSNavigation.enableReferenceCodeLens": {
+					"type": "boolean",
+					"default": false,
+					"description": "Whether to enable CSS class name reference code lens, which will show class name reference count."
+				},
+				"CSSNavigation.enableGlobalEmbeddedCSS": {
+					"type": "boolean",
+					"default": false,
+					"description": "If your HTML codes contain imported CSS or embedded CSS fragments which should be shared across whole workspace, set this option to `true`."
+				},
+				"CSSNavigation.maxHoverStylePropertyCount": {
+					"type": "number",
+					"default": 4,
+					"description": "When mouse hover at a class or id attribute, how many style properties at most should show."
+				},
+				"CSSNavigation.activeHTMLFileExtensions": {
+					"type": "array",
+					"default": [
+						"html",
+						"ejs",
+						"erb",
+						"php",
+						"hbs",
+						"js",
+						"ts",
+						"jsx",
+						"tsx",
+						"vue",
+						"twig",
+						"astro",
+						"svelte"
+					],
+					"items": {
+						"type": "string"
+					},
+					"description": "The extensions of the HTML files, in where you can `go to definition`."
+				},
+				"CSSNavigation.activeCSSFileExtensions": {
+					"type": "array",
+					"default": [
+						"css",
+						"scss",
+						"sass",
+						"less"
+					],
+					"items": {
+						"type": "string"
+					},
+					"description": "The extensions of the CSS files, where you can `go to` and `peek`."
+				},
+				"CSSNavigation.excludeGlobPatterns": {
+					"type": "array",
+					"default": [
+						"**/node_modules/**",
+						"**/bower_components/**",
+						"**/vendor/**",
+						"**/coverage/**"
+					],
+					"items": {
+						"type": "string"
+					},
+					"description": "A glob pattern, which always use `/` as a path separator, defines paths to exclude when searching for CSS definitions or references."
+				},
+				"CSSNavigation.alwaysIncludeGlobPatterns": {
+					"type": "array",
+					"default": [],
+					"items": {
+						"type": "string"
+					},
+					"description": "A glob pattern, which always use `/` as a path separator, files match will always be included even they match `excludeGlobPatterns` or listed in `.gitignore` or `.npmignore`, or out of workspace directory. Strongly suggest you specifies the full start path, or relative path of current workspace, but should not specifies as start with `**/`. Otherwise, if you don't want specifying this, just open the files you want to import in vscode works too."
+				},
+				"CSSNavigation.searchAcrossWorkspaceFolders": {
+					"type": "boolean",
+					"default": false,
+					"description": "When `false` by default, only search CSS definition in current workspace folder. If your workspace folder requires css references from another workspace folder in current workspace, you should set this to `true`."
+				},
+				"CSSNavigation.ignoreSameNameCSSFile": {
+					"type": "boolean",
+					"default": true,
+					"description": "When enabled, a CSS file is ignored if an SCSS, Sass, or Less file with the same basename exists in the same directory. This avoids duplicate results when preprocessors compile to a same-name CSS file."
+				},
+				"CSSNavigation.ignoreCustomAndComponentTagDefinition": {
+					"type": "boolean",
+					"default": true,
+					"description": "When `true` by default, Custom-Element or Component tag (like React Component) definition going from HTML to CSS will be ignored, such that it goes to it's custom-element or component definition place directly which has implemented by other plugins."
+				},
+				"CSSNavigation.ignoreFilesBy": {
+					"type": "array",
+					"items": {
+						"type": "string",
+						"enum": [
+							".gitignore",
+							".npmignore"
+						]
+					},
+					"default": [
+						".gitignore"
+					],
+					"description": "Specifies it to ignore files and directories list in `.gitignore` or `.npmignore` when looking for html or css files."
+				},
+				"CSSNavigation.enableLogLevelMessage": {
+					"type": "boolean",
+					"default": false,
+					"description": "Whether enables log level message, set it to `true` for debugging."
+				},
+				"CSSNavigation.maxFileCount": {
+					"type": "number",
+					"default": 1000,
+					"description": "The maximum number of files to scan per file type. Increase this in large projects if some files are missing."
+				}
+			}
+		}
+	},
+	"scripts": {
+		"vscode:prepublish": "npm run build",
+		"build": "tsc -b",
+		"watch": "tsc -b -w",
+		"postinstall": "cd client && npm install && cd ../server && npm install && cd ..",
+		"e2e-test": "sh ./client/test/scripts/e2e.sh",
+		"test": "vitest tests",
+		"package": "vsce package",
+		"publish": "vsce publish"
+	},
+	"devDependencies": {
+		"@eslint/js": "^10.0.1",
+		"@types/fs-extra": "^9.0.1",
+		"@types/glob": "^7.1.3",
+		"@types/mocha": "^10.0.10",
+		"@types/node": "^22.7.4",
+		"@types/vscode": "1.91.0",
+		"@vscode/test-electron": "^2.4.1",
+		"eslint": "^10.4.1",
+		"mocha": "^11.1.0",
+		"typescript": "^6.0.0",
+		"typescript-eslint": "^8.60.1",
+		"vitest": "^3.2.4"
+	},
+	"dependencies": {
+		"fs-extra": "^9.0.1",
+		"glob": "^7.1.6",
+		"minimatch": "^10.2.2"
+	}
+}

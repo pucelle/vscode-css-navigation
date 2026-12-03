@@ -79,6 +79,10 @@ export abstract class BaseServiceMap<S extends BaseService> extends FileTracker 
 	 */
 	async getFreshly(uri: string): Promise<S | undefined> {
 		await this.uriBeFresh(uri)
+		if (!this.trackingMap.has(uri)) {
+			return undefined
+		}
+
 		this.trackingMap.setUseTime(uri, this.timestamp)
 
 		return this.serviceMap.get(uri)

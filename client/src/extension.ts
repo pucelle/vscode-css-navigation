@@ -164,7 +164,7 @@ export function activate(context: vscode.ExtensionContext): CSSNavigationExtensi
 	// Register language server.
 	context.subscriptions.push(
 		vscode.workspace.onDidChangeConfiguration((event) => {
-			if (event.affectsConfiguration('CSSNavigation')) {
+			if (event.affectsConfiguration('CSSNavigation') || event.affectsConfiguration('files.watcherExclude')) {
 				void extension.onConfigurationChanged(event)
 			}
 		}),
@@ -236,6 +236,7 @@ export class CSSNavigationExtension {
 	/** Get configuration object. */
 	private getConfigObject(uri?: vscode.Uri): Configuration {
 		const config = uri ? vscode.workspace.getConfiguration('CSSNavigation', uri) : this.config
+		let watcherExcludes = vscode.workspace.getConfiguration('files', uri).get<Record<string, boolean>>('watcherExclude', {})
 
 		return {
 			enableGoToDefinition: config.get('enableGoToDefinition', true),
@@ -256,6 +257,7 @@ export class CSSNavigationExtension {
 			activeHTMLFileExtensions: config.get('activeHTMLFileExtensions', []),
 			activeCSSFileExtensions: config.get('activeCSSFileExtensions', []),
 			excludeGlobPatterns: config.get('excludeGlobPatterns') || [],
+			watcherExcludePatterns: Object.keys(watcherExcludes).filter(pattern => watcherExcludes[pattern]),
 			alwaysIncludeGlobPatterns: config.get('alwaysIncludeGlobPatterns', []),
 			jsClassNameReferenceNames: config.get('jsClassNameReferenceNames', []),
 			diagnosticIgnoredClassNames: config.get('diagnosticIgnoredClassNames', []),

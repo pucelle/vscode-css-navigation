@@ -7,20 +7,17 @@ interface FileTrackerItem {
 	/** Related document, exist for only opened reason. */
 	document: TextDocument | null
 
-	/** 
-	 * Document version.
-	 * If is 0, means needs to be updated.
-	 */
+	/** Last version received from the editor. */
 	version: number
+
+	/** Cache revision, changed on edits or when switching between editor and disk. */
+	revision: symbol
 
 	/** Union of byte mask of `TrackReason`. */
 	reason: TrackingReasonMask | 0
 
 	/** Latest used time, use it only for imported reason. */
 	latestUseTime: number
-
-	/** if file opened, it can capture it's change event. */
-	opened: boolean
 
 	/** Is document content fresh. */
 	fresh: boolean
@@ -130,22 +127,6 @@ export class TrackingMap {
 		return this.trackingMap.get(uri)!.document
 	}
 
-	/** 
-	 * Must ensure uri existing.
-	 * Only opened document get cached.
-	 */
-	setDocument(uri: string, document: TextDocument | null) {
-		let item = this.trackingMap.get(uri)!
-
-		if (item.reason & TrackingReasonMask.Opened) {
-			item.document = document
-		}
-
-		if (document) {
-			item.version = document.version
-		}
-	}
-
 	/** Must ensure uri existing. */
 	setUseTime(uri: string, time: number) {
 		this.trackingMap.get(uri)!.latestUseTime = time
@@ -238,6 +219,7 @@ export class TrackingMap {
 
 	delete(uri: string) {
 		this.trackingMap.delete(uri)
+		this.allFresh = false
 
 		let importURIs = this.importMap.getByLeft(uri)
 		this.importMap.deleteLeft(uri)
@@ -256,32 +238,20 @@ export class TrackingMap {
 		this.allFresh = false
 	}
 
-	/** 
-	 * Track or re-track by reason.
-	 * Can call it after file content changed.
-	 */
+	/** Track a file or add another reason to keep it tracked. */
 	trackByReason(uri: string, reason: TrackingReasonMask | 0) {
 		let item = this.trackingMap.get(uri)
 
 		if (item) {
 			item.reason |= reason
-
-			// Validate opened document version.
-			if (item.opened && item.document) {
-				if (item.version !== item.document.version) {
-					this.makeExpire(uri)
-				}
-			}
-
-			// When can't compare document, treat as fresh.
 		}
 		else {
 			item = {
 				document: null,
 				version: 0,
+				revision: Symbol(),
 				reason,
 				latestUseTime: 0,
-				opened: false,
 				fresh: false,
 			}
 
@@ -298,14 +268,13 @@ export class TrackingMap {
 		let item = this.trackingMap.get(uri)
 
 		if (item) {
-			let fileChanged = document.version !== item.version
+			let fileChanged = !item.document || document.version !== item.version
 			item.document = document
 			item.version = document.version
 			item.reason |= TrackingReasonMask.Opened
-			item.opened = true
 
 			if (fileChanged) {
-				this.makeExpire(uri)
+				this.expire(uri)
 			}
 
 			this.checkImportedRecursively(uri)
@@ -314,9 +283,9 @@ export class TrackingMap {
 			item = {
 				document,
 				version: document.version,
+				revision: Symbol(),
 				reason: TrackingReasonMask.Opened,
 				latestUseTime: 0,
-				opened: true,
 				fresh: false,
 			}
 
@@ -325,7 +294,7 @@ export class TrackingMap {
 		}
 	}
 
-	/** Remove reason, if file has no reason, delete it. */
+	/** Remove a tracking reason and release the editor document when it closes. */
 	removeReason(uri: string, reason: TrackingReasonMask) {
 		let item = this.trackingMap.get(uri)
 		if (!item) {
@@ -341,23 +310,19 @@ export class TrackingMap {
 		this.checkImportedRecursively(uri)
 	}
 
-	/** After knows that file get expired. */
-	private makeExpire(uri: string) {
-		let item = this.trackingMap.get(uri)
-		if (!item) {
-			return
-		}
+	/** Identify the content a pending update is allowed to mark fresh. */
+	getRevision(uri: string): symbol | undefined {
+		return this.trackingMap.get(uri)?.revision
+	}
 
-		let fresh = item.fresh
-		if (!fresh) {
-			return
-		}
-		
+	/** Invalidate cached content and return whether it was previously fresh. */
+	expire(uri: string): boolean {
+		let item = this.trackingMap.get(uri)!
+		let wasFresh = item.fresh
+		item.revision = Symbol()
 		item.fresh = false
-		item.version = 0
 		this.allFresh = false
 
-		// Will replace import mapping after reload, here no need to clear import mapping.
-		// this.importMap.deleteLeft(uri)
+		return wasFresh
 	}
 }

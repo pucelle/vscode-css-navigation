@@ -1,0 +1,10 @@
+{
+	"name": "vscode-css-navigation-client",
+	"description": "Client Part",
+	"engines": {
+		"vscode": "^1.91.0"
+	},
+	"dependencies": {
+		"vscode-languageclient": "^10.0.0"
+	}
+}
