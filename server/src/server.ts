@@ -164,6 +164,7 @@ connection.onDidChangeConfiguration(params => {
 	void server.onUpdatedConfiguration(params.settings as Configuration)
 })
 
+connection.onShutdown(() => server?.dispose())
 documents.listen(connection)
 connection.listen()
 
@@ -267,6 +268,12 @@ class CSSNavigationServer {
 		})
 
 		Logger.log(`📁 Server for workspace "${path.basename(this.options.workspaceFolderPath)}" started.`)
+	}
+
+	/** Release HTML import ownership before stopping the stylesheet tracker. */
+	dispose() {
+		this.htmlServiceMap.dispose()
+		this.cssServiceMap.dispose()
 	}
 
 	private pickServiceMap(document: TextDocument): HTMLServiceMap | CSSServiceMap | null {

@@ -22,9 +22,6 @@ export class CSSServiceMap extends BaseServiceMap<CSSService> {
 
 	protected identifier = 'css'
 
-	/** Class map to contains all the class names and their count of whole service. */
-	protected definedClassNamesSet: Map<string, number> = new Map()
-
 	protected override *walkAvailableServices(): IterableIterator<CSSService> {
 		let activeURIs = new Set(this.trackingMap.walkActiveURIs())
 
@@ -67,18 +64,8 @@ export class CSSServiceMap extends BaseServiceMap<CSSService> {
 		return new CSSService(document, this.config)
 	}
 
-	/** Parse document to CSS service, and analyze imported. */
-	protected override async parseDocument(uri: string, document: TextDocument) {
-		await super.parseDocument(uri, document)
-
-		let cssService = this.serviceMap.get(uri)
-		if (!cssService) {
-			return
-		}
-
-		// If having `@import ...`, load it.
-		let importURIs = await cssService.getImportedCSSURIs()
-
+	/** Track stylesheet dependencies for this revision. */
+	protected override updateImports(uri: string, importURIs: string[]) {
 		for (let importURI of importURIs) {
 			this.trackMoreURI(importURI)
 		}

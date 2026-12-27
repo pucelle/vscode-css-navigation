@@ -22,6 +22,9 @@ export abstract class BaseServiceMap<S extends BaseService> extends FileTracker 
 	/** HTML or CSS Service map by uri. */
 	protected serviceMap: Map<string, S> = new Map()
 
+	/** Definition counts across available services. */
+	protected definedClassNamesSet = new Map<string, number>()
+
 	/** The timestamp when last time using service. */
 	protected timestamp: number = 0
 
@@ -50,19 +53,39 @@ export abstract class BaseServiceMap<S extends BaseService> extends FileTracker 
 
 	protected override onReleaseResources() {
 		this.serviceMap.clear()
+		this.definedClassNamesSet.clear()
 	}
 
-	// eslint-disable-next-line @typescript-eslint/require-await -- overrides FileTracker.parseDocument, whose contract returns a Promise
-	protected override async parseDocument(uri: string, document: TextDocument) {
+	/** Resolve imports before publishing a service for the current revision. */
+	protected override async parseDocument(uri: string, document: TextDocument, revision: symbol) {
+		let service: S
 		try {
-			let service = this.createService(document)
-			this.serviceMap.set(uri, service)
+			service = this.createService(document)
 		}
 		catch (err) {
 			Logger.error(`Failed to parse ${uri}, please contact me on github`)
 			Logger.error(err)
+			return
+		}
+
+		let imports = this.shouldTrackImports() ? await service.getImportedCSSURIs() : null
+		if (this.trackingMap.getRevision(uri) !== revision) {
+			return
+		}
+
+		this.serviceMap.set(uri, service)
+		if (imports) {
+			this.updateImports(uri, imports)
 		}
 	}
+
+	/** HTML imports are optional, stylesheet imports are always tracked. */
+	protected shouldTrackImports(): boolean {
+		return true
+	}
+
+	/** Update import relationships only for a snapshot that is still current. */
+	protected abstract updateImports(uri: string, imports: string[]): void
 
 	protected *walkAvailableServices(): IterableIterator<S> {
 		for (let uri of this.trackingMap.walkActiveURIs()) {
@@ -93,7 +116,13 @@ export abstract class BaseServiceMap<S extends BaseService> extends FileTracker 
 		let uri = document.uri
 
 		if (!this.trackingMap.has(uri)) {
-			this.trackOpenedDocument(document)
+			// A diagnostic or CodeLens request can outlive the editor it started in.
+			let opened = this.documents.get(uri)
+			if (!opened || opened.version !== document.version) {
+				return undefined
+			}
+
+			this.trackOpenedDocument(opened)
 		}
 
 		return this.getFreshly(uri)

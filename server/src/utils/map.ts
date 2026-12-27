@@ -497,69 +497,19 @@ export class TwoWayListMap<L, R> {
 		}
 	}
 
-	/** Replace left and all it's associated right keys. */
+	/** Replace all pairs on the left, including repeated values in the reverse index. */
 	replaceLeft(l: L, rs: R[]) {
-		let oldRs = this.lm.get(l)
-
-		if (oldRs) {
-			for (let r of rs) {
-				if (!oldRs.includes(r)) {
-					this.rm.add(r, l)
-				}
-			}
-
-			for (let r of oldRs) {
-				if (!rs.includes(r)) {
-					this.rm.delete(r, l)
-				}
-			}
-		}
-		else {
-			for (let r of rs) {
-				this.rm.add(r, l)
-			}
-		}
-
-		if (rs.length === 0) {
-			if (oldRs) {
-				this.lm.deleteOf(l)
-			}
-		}
-		else {
-			this.lm.set(l, rs)
+		this.deleteLeft(l)
+		for (let r of rs) {
+			this.add(l, r)
 		}
 	}
 
-	/** Replace right and all it's associated left keys. */
+	/** Replace all pairs on the right with the same multiplicity on both sides. */
 	replaceRight(r: R, ls: L[]) {
-		let oldLs = this.rm.get(r)
-
-		if (oldLs) {
-			for (let l of ls) {
-				if (!oldLs.includes(l)) {
-					this.lm.add(l, r)
-				}
-			}
-
-			for (let l of oldLs) {
-				if (!ls.includes(l)) {
-					this.lm.delete(l, r)
-				}
-			}
-		}
-		else {
-			for (let l of ls) {
-				this.lm.add(l, r)
-			}
-		}
-
-		if (ls.length === 0) {
-			if (oldLs) {
-				this.rm.deleteOf(r)
-			}
-		}
-		else {
-			this.rm.set(r, ls)
+		this.deleteRight(r)
+		for (let l of ls) {
+			this.add(l, r)
 		}
 	}
 

@@ -166,10 +166,10 @@ export class TrackingMap {
 		// A gets Included, then B gets Imported, then C gets Imported
 
 		if (this.isImportedAncestrally(uri)) {
-			item.reason |= TrackingReasonMask.Imported
+			this.setReason(item, item.reason | TrackingReasonMask.Imported)
 		}
 		else {
-			item.reason &= ~TrackingReasonMask.Imported
+			this.setReason(item, item.reason & ~TrackingReasonMask.Imported)
 		}
 
 		// Validate all imported reason to imported recursively.
@@ -181,6 +181,15 @@ export class TrackingMap {
 				}
 			}
 		}
+	}
+
+	/** Rebuild aggregate class indexes when a cached file enters or leaves the active set. */
+	private setReason(item: FileTrackerItem, reason: TrackingReasonMask | 0) {
+		if (Boolean(item.reason) !== Boolean(reason)) {
+			this.allFresh = false
+		}
+
+		item.reason = reason
 	}
 
 	/** Test whether been imported, or ancestrally imported by any included or opened. */
@@ -243,7 +252,7 @@ export class TrackingMap {
 		let item = this.trackingMap.get(uri)
 
 		if (item) {
-			item.reason |= reason
+			this.setReason(item, item.reason | reason)
 		}
 		else {
 			item = {
@@ -271,7 +280,7 @@ export class TrackingMap {
 			let fileChanged = !item.document || document.version !== item.version
 			item.document = document
 			item.version = document.version
-			item.reason |= TrackingReasonMask.Opened
+			this.setReason(item, item.reason | TrackingReasonMask.Opened)
 
 			if (fileChanged) {
 				this.expire(uri)
@@ -301,7 +310,7 @@ export class TrackingMap {
 			return
 		}
 
-		item.reason &= ~reason
+		this.setReason(item, item.reason & ~reason)
 
 		if (reason & TrackingReasonMask.Opened && item.document) {
 			item.document = null

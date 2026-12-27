@@ -1,6 +1,11 @@
 # ChangeLog
 
 
+## [2.15.11]
+
+- Fix memory leaks that kept closed documents, unused stylesheets, and file watchers in memory.
+
+
 ## [2.15.10]
 
 - When imported stylesheets from `node_modules`, can correctly track it.

@@ -12,9 +12,6 @@ export class HTMLServiceMap extends BaseServiceMap<HTMLService> {
 	protected identifier = 'html'
 	protected cssServiceMap!: CSSServiceMap
 
-	/** All the defined class names and their count of whole service. */
-	protected definedClassNamesSet: Map<string, number> = new Map()
-
 	/** All the referenced class names and their count of whole service. */
 	protected referencedClassNamesSet: Map<string, number> = new Map()
 
@@ -34,31 +31,20 @@ export class HTMLServiceMap extends BaseServiceMap<HTMLService> {
 		this.cssServiceMap = cssServiceMap
 	}
 
-	protected override untrackURI(uri: string) {
-		super.untrackURI(uri)
-
-		if (this.config.enableGlobalEmbeddedCSS) {
-			let oldImportURIs = this.cssImportMap.getByLeft(uri)
-			this.cssImportMap.deleteLeft(uri)
-
-			if (oldImportURIs) {
-				this.checkImportURIsImported(oldImportURIs)
-			}
-		}
-	}
-
-	private checkImportURIsImported(importURIs: string[]) {
-		for (let importURI of importURIs) {
-
-			// Have no import to it from any html file.
-			if (this.cssImportMap.countOfRight(importURI) === 0) {
-				this.cssServiceMap.trackingMap.removeReason(importURI, TrackingReasonMask.ForceImported)
-			}
-		}
+	/** Release the styles owned by a removed HTML file. */
+	protected override onFileUntracked(uri: string) {
+		super.onFileUntracked(uri)
+		this.updateImports(uri, [])
 	}
 
 	protected override onReleaseResources() {
 		super.onReleaseResources()
+		this.referencedClassNamesSet.clear()
+
+		// Drop only the HTML ownership. Workspace and open files remain tracked.
+		for (let uri of this.cssImportMap.rightKeys()) {
+			this.cssServiceMap.trackingMap.removeReason(uri, TrackingReasonMask.ForceImported)
+		}
 		this.cssImportMap.clear()
 	}
 
@@ -106,28 +92,24 @@ export class HTMLServiceMap extends BaseServiceMap<HTMLService> {
 		return new HTMLService(document, this.config)
 	}
 
-	/** Parse document to HTML service, and analyze imported. */
-	protected override async parseDocument(uri: string, document: TextDocument) {
-		await super.parseDocument(uri, document)
+	/** Only globally shared HTML styles need persistent imports. */
+	protected override shouldTrackImports() {
+		return this.config.enableGlobalEmbeddedCSS
+	}
 
-		if (this.config.enableGlobalEmbeddedCSS) {
-			let htmlService = this.serviceMap.get(uri)
-			if (!htmlService) {
-				return
+	/** Release stylesheets removed by an edit once no HTML document imports them. */
+	protected override updateImports(uri: string, importURIs: string[]) {
+		let oldImportURIs = this.cssImportMap.getByLeft(uri) ?? []
+
+		for (let importURI of importURIs) {
+			this.cssServiceMap.trackMoreURI(importURI, TrackingReasonMask.ForceImported)
+		}
+
+		this.cssImportMap.replaceLeft(uri, importURIs)
+		for (let importURI of oldImportURIs) {
+			if (!this.cssImportMap.hasRight(importURI)) {
+				this.cssServiceMap.trackingMap.removeReason(importURI, TrackingReasonMask.ForceImported)
 			}
-
-			let oldImportURIs = [...this.cssImportMap.getByLeft(uri) ?? []]
-
-			// If having `@import ...`, load it.
-			let importURIs = await htmlService.getImportedCSSURIs()
-
-			// Force import css uris.
-			for (let importURI of importURIs) {
-				this.cssServiceMap.trackMoreURI(importURI, TrackingReasonMask.ForceImported)
-			}
-
-			this.cssImportMap.replaceLeft(uri, importURIs)
-			this.checkImportURIsImported(oldImportURIs)
 		}
 	}
 }

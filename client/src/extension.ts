@@ -152,9 +152,8 @@ export function activate(context: vscode.ExtensionContext): CSSNavigationExtensi
 
 	// Register a content provider to open remote URI.
 	const httpProvider = new class implements vscode.TextDocumentContentProvider {
-		provideTextDocumentContent(myURI: vscode.Uri): Promise<string> {
-			const uri = myURI.path
-			return fetchAsText(uri)
+		provideTextDocumentContent(myURI: vscode.Uri, token: vscode.CancellationToken): Promise<string> {
+			return fetchAsText(myURI.path, token)
 		}
 	}
 

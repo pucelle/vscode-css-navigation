@@ -46,6 +46,13 @@ export interface FileTrackerOptions {
 	watchTargetedFiles?: boolean
 }
 
+/** Paths deleted while a file stat or directory walk is still pending. */
+interface PendingScan {
+	root: string
+	deleted: string[]
+}
+
+
 /** Clean long-unused imported only or no reason sources every 5 mins. */
 const CHECK_UNUSED_TIME_INTERVAL = 5 * 60 * 1000
 
@@ -68,12 +75,20 @@ export abstract class FileTracker {
 	/** Files reached through an import, direct lookup or always-include glob. */
 	private readonly outsideScanURIs = new Set<string>()
 
+	/** Deletion events invalidate only scans already in progress. */
+	private readonly pendingScans = new Set<PendingScan>()
+
 	protected abstract identifier: string
 	protected test: TrackingTest
 	protected startDataLoaded: boolean = true
 	protected updating: Promise<void> | null = null
 	protected releaseTimeout: NodeJS.Timeout | null = null
-	protected releaseImportedTimeout: NodeJS.Timeout | null = null
+
+	/** A stopped tracker must not acquire resources from pending workspace scans. */
+	private disposed = false
+
+	/** Periodic cleanup of imports no longer used by a tracked file. */
+	private readonly importCleanupInterval: NodeJS.Timeout
 
 	/**
 	 * update request may come from track, or beFresh, we cant make sure they will have no conflict
@@ -98,7 +113,23 @@ export abstract class FileTracker {
 		}
 
 		// Clean long-unused imported only sources every 5mins.
-		setInterval(this.clearImportedOnlyResources.bind(this), CHECK_UNUSED_TIME_INTERVAL)
+		this.importCleanupInterval = setInterval(this.clearImportedOnlyResources.bind(this), CHECK_UNUSED_TIME_INTERVAL)
+	}
+
+	/** Stop background work and release cached files and directory watches. */
+	dispose() {
+		if (this.disposed) {
+			return
+		}
+
+		this.disposed = true
+		clearInterval(this.importCleanupInterval)
+		if (this.releaseTimeout) {
+			clearTimeout(this.releaseTimeout)
+			this.releaseTimeout = null
+		}
+
+		this.releaseResources()
 	}
 
 	/** When document opened or content changed from vscode editor. */
@@ -128,6 +159,7 @@ export abstract class FileTracker {
 
 	/** After changes of files or folders. */
 	async onWatchedFileOrFolderChanged(params: DidChangeWatchedFilesParams) {
+		let scans: Promise<void>[] = []
 		for (let change of params.changes) {
 			let uri = change.uri
 			let fsPath = URI.parse(uri).fsPath
@@ -135,83 +167,72 @@ export abstract class FileTracker {
 				continue
 			}
 
-			// Already tracked dependencies can be excluded from the workspace scan.
-			if (this.trackingMap.has(uri) && (change.type !== FileChangeType.Deleted || this.targetedWatches?.has(uri))) {
-				this.expireClosedFile(uri)
-				continue
-			}
-
-			// New file or folder.
-			if (change.type === FileChangeType.Created) {
-
-				// If haven't loaded whole workspace, no need to load newly created.
-				if (!this.startDataLoaded) {
-					continue
-				}
-
-				void this.tryTrackFileOrFolder(fsPath, TrackingReasonMask.Included).catch(Logger.error)
-			}
-
-			// File or folder that content changed.
-			else if (change.type === FileChangeType.Changed) {
-				try {
-					let stat = await fs.stat(fsPath)
-					if (stat && stat.isFile()) {
-						if (this.test.shouldTrackPath(fsPath)) {
-							this.trackPath(fsPath, TrackingReasonMask.Included)
-						}
-					}
-				}
-				catch (error) {
-					if (!isMissingFileError(error)) {
-						Logger.error(error)
-					}
-				}
-			}
-
-			// Deleted file or folder.
-			else if (change.type === FileChangeType.Deleted) {
+			if (change.type === FileChangeType.Deleted) {
 				this.afterDirDeleted(uri)
 			}
+			else if (this.trackingMap.has(uri)) {
+				this.expireClosedFile(uri)
+			}
+			else if (change.type === FileChangeType.Created && this.startDataLoaded) {
+				scans.push(this.tryTrackFileOrFolder(fsPath))
+			}
+			else if (change.type === FileChangeType.Changed && this.test.shouldIncludePath(fsPath)) {
+				scans.push(this.tryTrackFileOrFolder(fsPath, false))
+			}
 		}
+
+		await Promise.all(scans)
 	}
 
 
 	/** Track file or folder. */
-	private async tryTrackFileOrFolder(fsPath: string, reason: TrackingReasonMask) {
-		if (this.test.shouldExcludePath(fsPath)) {
+	private async tryTrackFileOrFolder(fsPath: string, includeFolders = true) {
+		if (this.disposed || this.test.shouldExcludePath(fsPath)) {
 			return
 		}
 
-		let stat: fs.Stats
+		let scan: PendingScan = {root: URI.file(fsPath).toString(), deleted: []}
+		this.pendingScans.add(scan)
 		try {
-			stat = await fs.stat(fsPath)
+			let stat = await fs.stat(fsPath)
+			if (!this.pendingScans.has(scan)) {
+				return
+			}
+
+			if (includeFolders && stat.isDirectory()) {
+				await this.tryTrackFolder(fsPath, scan)
+			}
+			else if (stat.isFile() && this.test.shouldIncludePath(fsPath)) {
+				this.trackURI(scan.root, TrackingReasonMask.Included)
+			}
 		}
 		catch (error) {
 			if (!isMissingFileError(error)) {
 				throw error
 			}
-			return
 		}
-		if (stat.isDirectory()) {
-			await this.tryTrackFolder(fsPath, reason)
-		}
-		else if (stat.isFile()) {
-			let filePath = fsPath
-			if (this.test.shouldTrackPath(filePath)) {
-				this.trackPath(filePath, reason)
-			}
+		finally {
+			this.pendingScans.delete(scan)
 		}
 	}
 	
 	/** Track folder. */
-	private async tryTrackFolder(folderPath: string, reason: TrackingReasonMask) {
+	private async tryTrackFolder(folderPath: string, scan: PendingScan) {
 		let filePathsGenerator = walkDirectoryToMatchFiles(folderPath, this.ignoreFilesBy, this.maxFileCount)
 		let count = 0
 
 		for await (let absPath of filePathsGenerator) {
+			if (!this.pendingScans.has(scan)) {
+				break
+			}
+
 			if (this.test.shouldTrackPath(absPath)) {
-				this.trackPath(absPath, reason)
+				let uri = URI.file(absPath).toString()
+				if (scan.deleted.some(deleted => uri === deleted || uri.startsWith(deleted + '/'))) {
+					continue
+				}
+
+				this.trackURI(uri, TrackingReasonMask.Included)
 				count++
 
 				if (count >= this.maxFileCount) {
@@ -224,6 +245,10 @@ export abstract class FileTracker {
 
 	/** Track more uri, normally imported uri. */
 	trackMoreURI(uri: string, reason: TrackingReasonMask | 0 = 0) {
+		if (this.disposed) {
+			return
+		}
+
 		let currentReason = this.trackingMap.getReason(uri) ?? 0
 		if (this.targetedWatches && !(currentReason & TrackingReasonMask.Included)) {
 			this.outsideScanURIs.add(uri)
@@ -232,12 +257,6 @@ export abstract class FileTracker {
 			}
 		}
 
-		this.trackURI(uri, reason)
-	}
-
-	/** Track or re-track file by file path, not validate whether should track here. */
-	private trackPath(filePath: string, reason: TrackingReasonMask | 0) {
-		let uri = URI.file(filePath).toString()
 		this.trackURI(uri, reason)
 	}
 
@@ -261,6 +280,10 @@ export abstract class FileTracker {
 
 	/** Track or re-track opened file from document, or update tracking, no matter files inside or outside workspace. */
 	trackOpenedDocument(document: TextDocument) {
+		if (this.disposed) {
+			return
+		}
+
 		let uri = document.uri
 		let hasTracked = this.trackingMap.has(uri)
 		let freshBefore = this.trackingMap.isFresh(uri)
@@ -291,6 +314,15 @@ export abstract class FileTracker {
 	/** After file or folder deleted from disk. */
 	private afterDirDeleted(deletedURI: string) {
 		let directoryPrefix = deletedURI.endsWith('/') ? deletedURI : deletedURI + '/'
+		for (let scan of this.pendingScans) {
+			if (scan.root === deletedURI || scan.root.startsWith(directoryPrefix)) {
+				this.pendingScans.delete(scan)
+			}
+			else if (deletedURI.startsWith(scan.root + '/')) {
+				scan.deleted.push(deletedURI)
+			}
+		}
+
 		for (let uri of this.trackingMap.getURIs()) {
 			if (uri === deletedURI || uri.startsWith(directoryPrefix)) {
 				if (this.targetedWatches?.has(uri)) {
@@ -412,7 +444,7 @@ export abstract class FileTracker {
 			}
 		}
 
-		if (this.trackingMap.allFresh) {
+		if (this.disposed || this.trackingMap.allFresh) {
 			return
 		}
 
@@ -516,7 +548,7 @@ export abstract class FileTracker {
 				}
 			}
 
-			await this.tryTrackFileOrFolder(this.startPath!, TrackingReasonMask.Included)
+			await this.tryTrackFileOrFolder(this.startPath!)
 
 			this.startDataLoaded = true
 		}
@@ -570,7 +602,7 @@ export abstract class FileTracker {
 				document = loaded
 				if (!exists) {
 					// Keep the dependency and its watcher for recreation at the same path.
-					this.onFileExpired(uri)
+					this.onFileUntracked(uri)
 					this.trackingMap.setImported([], uri)
 					this.trackingMap.setFresh(uri, true)
 				}
@@ -580,7 +612,7 @@ export abstract class FileTracker {
 		if (document) {
 			// LSP reuses the editor document object for later edits.
 			let snapshot = TextDocument.create(document.uri, document.languageId, document.version, document.getText())
-			await this.parseDocument(uri, snapshot)
+			await this.parseDocument(uri, snapshot, revision)
 
 			if (this.trackingMap.getRevision(uri) === revision) {
 				this.trackingMap.setFresh(uri, true)
@@ -625,7 +657,7 @@ export abstract class FileTracker {
 	}
 
 	/** Parsed document by the way you need. */
-	protected async parseDocument(_uri: string, _document: TextDocument) {}
+	protected async parseDocument(_uri: string, _document: TextDocument, _revision: symbol) {}
 
 
 
@@ -635,7 +667,7 @@ export abstract class FileTracker {
 			clearTimeout(this.releaseTimeout)
 		}
 
-		if (isFinite(this.releaseTimeoutMs)) {
+		if (!this.disposed && isFinite(this.releaseTimeoutMs)) {
 			this.releaseTimeout = setTimeout(this.releaseResources.bind(this), this.releaseTimeoutMs)
 		}
 	}
@@ -643,11 +675,8 @@ export abstract class FileTracker {
 	/** Release all resources. */
 	protected releaseResources() {
 		let size = this.trackingMap.size()
-		if (size === 0) {
-			return
-		}
-
-		this.startDataLoaded = false
+		this.startDataLoaded = !this.startPath
+		this.pendingScans.clear()
 		this.targetedWatches?.clear()
 		this.outsideScanURIs.clear()
 		this.trackingMap.clear()

@@ -141,6 +141,22 @@ describe('file tracker refresh for node_modules', () => {
 
 
 describe('targeted file watches', () => {
+	it('closes a shared directory watcher once and ignores tracking after disposal', () => {
+		let watcher = mockDirectoryWatch()
+		let tracker = new RecoverableTracker(true)
+		let directory = 'file:///workspace/node_modules/package/'
+		tracker.trackMoreURI(directory + 'first.scss')
+		tracker.trackMoreURI(directory + 'second.scss')
+		expect(watch).toHaveBeenCalledOnce()
+
+		tracker.dispose()
+		tracker.dispose()
+		tracker.trackMoreURI(directory + 'late.scss')
+		expect(watcher.close).toHaveBeenCalledOnce()
+		expect(watch).toHaveBeenCalledOnce()
+		expect(tracker.trackingMap.size()).toBe(0)
+	})
+
 	it('checks closed dependencies on lookup and renews their watchers after a missed removal and replacement', async () => {
 		let watcher = mockDirectoryWatch()
 		let tracker = new RecoverableTracker(true)
@@ -227,6 +243,7 @@ function mockDirectoryWatch() {
 function mockFileStat(inode: number, time: number) {
 	return {
 		isFile: () => true,
+		isDirectory: () => false,
 		dev: 1,
 		ino: inode,
 		size: 10,
@@ -237,6 +254,42 @@ function mockFileStat(inode: number, time: number) {
 
 
 describe('file tracker recovery during Git updates', () => {
+	it.each([FileChangeType.Created, FileChangeType.Changed])('ignores a late stat after deletion for event %i', async type => {
+		let tracker = new RecoverableTracker()
+		let uri = 'file:///workspace/new.scss'
+		let finish!: (stat: fs.Stats) => void
+		vi.mocked(fs.stat).mockImplementationOnce(() => new Promise(resolve => {
+			finish = resolve
+		}))
+
+		let pending = tracker.onWatchedFileOrFolderChanged({changes: [{uri, type}]})
+		await tracker.onWatchedFileOrFolderChanged({changes: [{uri, type: FileChangeType.Deleted}]})
+		finish(mockFileStat(1, 1))
+		await pending
+		expect(tracker.trackingMap.has(uri)).toBe(false)
+
+		vi.mocked(fs.stat).mockResolvedValueOnce(mockFileStat(2, 2))
+		await tracker.onWatchedFileOrFolderChanged({changes: [{uri, type: FileChangeType.Created}]})
+		expect(tracker.trackingMap.has(uri)).toBe(true)
+		tracker.dispose()
+	})
+
+	it('skips deleted children of an ongoing directory scan without losing siblings', async () => {
+		let tracker = new RecoverableTracker()
+		let folder = 'file:///workspace/styles'
+		let deleted = folder + '/deleted.scss'
+		vi.mocked(fs.stat).mockResolvedValueOnce({isDirectory: () => true} as fs.Stats)
+		vi.mocked(fs.readdir).mockResolvedValueOnce(['deleted.scss', 'keep.scss'] as any)
+		vi.mocked(fs.lstat).mockResolvedValue(mockFileStat(1, 1))
+		await tracker.onWatchedFileOrFolderChanged({changes: [
+			{uri: folder, type: FileChangeType.Created},
+			{uri: deleted, type: FileChangeType.Deleted},
+		]})
+
+		expect(tracker.trackingMap.getURIs()).toEqual([folder + '/keep.scss'])
+		tracker.dispose()
+	})
+
 	it('releases both update locks after a failed parse and retries on the next request', async () => {
 		vi.spyOn(Logger, 'error').mockImplementation(() => {})
 		let tracker = new RecoverableTracker()
